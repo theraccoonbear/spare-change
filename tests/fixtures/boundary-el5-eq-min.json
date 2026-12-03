@@ -1,0 +1,14 @@
+{
+  "sources": [
+    {
+      "source": "other",
+      "five_hour": {"seconds_until_reset": 1, "elapsed_percentage": 1, "used_percentage": 1},
+      "seven_day": {"elapsed_percentage": 1, "used_percentage": 1}
+    },
+    {
+      "source": "claude",
+      "five_hour": {"seconds_until_reset": 600, "elapsed_percentage": 90, "used_percentage": 10},
+      "seven_day": {"elapsed_percentage": 50, "used_percentage": 10}
+    }
+  ]
+}
