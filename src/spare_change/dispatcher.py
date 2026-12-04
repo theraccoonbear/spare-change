@@ -156,7 +156,11 @@ def tick(
     dry_s = "true" if dry else "false"
 
     try:
-        text = usage_text if usage_text is not None else mngr.usage()
+        text = (
+            usage_text
+            if usage_text is not None
+            else mngr.usage(cfg.budget.max_data_age_minutes * 60)
+        )
         reading = parse_usage(text)
     except (MngrError, UsageError) as exc:
         return _error(str(exc), out)

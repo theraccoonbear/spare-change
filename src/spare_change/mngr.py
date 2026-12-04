@@ -46,10 +46,14 @@ class Mngr:
         text = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
         return redact(text[:200])
 
-    def usage(self) -> str:
+    def usage(self, stale_after_seconds: int | None = None) -> str:
         """stdout of `mngr usage --format json`. stderr carries warnings and is
-        never mixed into the JSON."""
-        proc = self._run(["usage", "--format", "json"], USAGE_TIMEOUT)
+        never mixed into the JSON. stale_after_seconds aligns mngr's is_stale
+        age threshold with max_data_age_minutes."""
+        args = ["usage", "--format", "json"]
+        if stale_after_seconds:
+            args += ["--stale-after", str(int(stale_after_seconds))]
+        proc = self._run(args, USAGE_TIMEOUT)
         if proc.returncode != 0:
             raise MngrError(f"mngr usage failed: {self._err(proc)}")
         return proc.stdout

@@ -278,3 +278,18 @@ def test_wrappers_call_guard():
         p = root / "guard" / tool
         assert p.stat().st_mode & stat.S_IXUSR
         assert f"spare-change guard {tool}" in p.read_text()
+
+
+def test_mngr_usage_passes_stale_after():
+    import subprocess
+
+    from spare_change.mngr import Mngr
+
+    seen = []
+
+    def runner(argv, **kw):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, '{"sources": []}', "warning")
+
+    Mngr(binary="mngr", runner=runner).usage(1800)
+    assert seen == [["mngr", "usage", "--format", "json", "--stale-after", "1800"]]

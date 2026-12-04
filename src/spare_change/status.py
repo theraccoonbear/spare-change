@@ -50,7 +50,11 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     w("\n== usage\n")
     reading = None
     try:
-        text = usage_text if usage_text is not None else mngr.usage()
+        text = (
+            usage_text
+            if usage_text is not None
+            else mngr.usage(cfg.budget.max_data_age_minutes * 60)
+        )
         reading = parse_usage(text)
     except (MngrError, UsageError) as exc:
         w(f"error: {exc}\n")

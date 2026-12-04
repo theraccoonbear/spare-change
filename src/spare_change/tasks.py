@@ -18,6 +18,7 @@ All GitHub access here is read only and uses the real gh binary.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -183,11 +184,18 @@ def next_task(cfg: Config, runner: Runner | None = None, warn=None) -> dict | No
             listings[repo.name] = list_open_issues(repo.name, runner)
         except TaskError as exc:
             failures.append(str(exc))
-            if warn:
-                warn(str(exc))
-            events.emit("error", {"where": "task.next", "message": str(exc)}, source="cli")
     if len(failures) == len(repos):
-        raise TaskError("; ".join(failures))
+        token = "set" if os.environ.get("GH_TOKEN") else "unset"
+        msg = (
+            f"could not list issues in any of the {len(repos)} repos (GH_TOKEN is {token})."
+            f" First error: {failures[0]}"
+        )
+        events.emit("error", {"where": "task.next", "message": msg}, source="cli")
+        raise TaskError(msg)
+    for failure in failures:
+        if warn:
+            warn(failure)
+        events.emit("error", {"where": "task.next", "message": failure}, source="cli")
 
     current = data.get("current")
     if current:
