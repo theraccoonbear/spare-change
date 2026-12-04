@@ -1,8 +1,25 @@
 # Spare Change dispatcher image. Builds with podman or docker.
 ARG UV_VERSION=0.13.12
+ARG BASE_IMAGE=docker.io/library/python:3.12-slim-bookworm
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
-FROM docker.io/library/python:3.12-slim-bookworm
+# Download stage: fetches the pinned Claude Code binary and verifies its
+# sha256. The checksum comes from the release manifest for linux-x64 (glibc):
+# https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/manifest.json
+# When bumping CLAUDE_CODE_VERSION, update CLAUDE_CODE_SHA256 as well.
+FROM ${BASE_IMAGE} AS claude-dl
+ARG CLAUDE_CODE_VERSION=2.1.335
+ARG CLAUDE_CODE_SHA256=bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
+        -o /claude \
+        "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-x64/claude" \
+    && echo "${CLAUDE_CODE_SHA256}  /claude" | sha256sum -c - \
+    && chmod 755 /claude
+
+FROM ${BASE_IMAGE}
 
 ARG MNGR_VERSION=0.3.1
 ARG MNGR_USAGE_VERSION=0.2.1
@@ -15,7 +32,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates curl gh git jq tini tmux \
+        bash ca-certificates curl gh git jq procps rsync tini tmux xxd \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --uid "${AGENT_UID}" --shell /bin/bash agent
@@ -34,13 +51,11 @@ RUN uv tool install "imbue-mngr==${MNGR_VERSION}" \
         --with "imbue-mngr-claude-usage==${MNGR_CLAUDE_USAGE_VERSION}" \
     && chmod -R a+rX /opt/uv
 
-# Claude Code: run the installer under a private HOME, then link the binary.
-RUN mkdir -p /opt/claude-home && chown agent:agent /opt/claude-home
-USER agent
-RUN curl -fsSL https://claude.ai/install.sh | HOME=/opt/claude-home bash -s "${CLAUDE_CODE_VERSION}"
-USER root
-RUN ln -s "$(readlink -f /opt/claude-home/.local/bin/claude)" /usr/local/bin/claude \
-    && chmod -R a+rX /opt/claude-home
+# Claude Code: pinned standalone binary from the claude-dl stage. The build
+# fails if the installed version differs from CLAUDE_CODE_VERSION.
+COPY --from=claude-dl /claude /opt/claude/claude
+RUN ln -s /opt/claude/claude /usr/local/bin/claude \
+    && claude --version | grep -q "^${CLAUDE_CODE_VERSION} "
 
 COPY scripts/ /opt/spare-change/scripts/
 RUN chmod -R a+rX /opt/spare-change \
