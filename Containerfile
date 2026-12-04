@@ -1,4 +1,11 @@
-# Spare Change dispatcher image. Builds with podman or docker.
+# Spare Change image. Builds with podman or docker.
+#
+# Stages:
+#   uv         the uv binary
+#   claude-dl  downloads and verifies the pinned Claude Code binary
+#   app-build  installs the spare-change package into a venv from uv.lock
+#   dev        dev tools (pytest, ruff) plus the sources; used by make test/lint
+#   (final)    the runtime image
 ARG UV_VERSION=0.13.12
 ARG BASE_IMAGE=docker.io/library/python:3.12-slim-bookworm
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
@@ -18,6 +25,38 @@ RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 
         "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-x64/claude" \
     && echo "${CLAUDE_CODE_SHA256}  /claude" | sha256sum -c - \
     && chmod 755 /claude
+
+# App build stage: dependencies first (cached while uv.lock is unchanged), then
+# the package itself, non-editable, into /opt/spare-change/venv.
+FROM ${BASE_IMAGE} AS app-build
+COPY --from=uv /uv /usr/local/bin/
+ENV UV_PROJECT_ENVIRONMENT=/opt/spare-change/venv \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_PYTHON_DOWNLOADS=never
+WORKDIR /src
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY README.md ./
+COPY src/ src/
+RUN uv sync --frozen --no-dev --no-editable
+
+# Dev stage: runs tests and lint with no network and no bind mounts.
+FROM ${BASE_IMAGE} AS dev
+COPY --from=uv /uv /usr/local/bin/
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PYTHONDONTWRITEBYTECODE=1 \
+    RUFF_NO_CACHE=true
+WORKDIR /src
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project
+COPY README.md config.toml ./
+COPY src/ src/
+COPY tests/ tests/
+COPY guard/ guard/
+CMD ["uv", "run", "--no-sync", "pytest"]
 
 FROM ${BASE_IMAGE}
 
@@ -57,14 +96,25 @@ COPY --from=claude-dl /claude /opt/claude/claude
 RUN ln -s /opt/claude/claude /usr/local/bin/claude \
     && claude --version | grep -q "^${CLAUDE_CODE_VERSION} "
 
-COPY scripts/ /opt/spare-change/scripts/
-RUN chmod -R a+rX /opt/spare-change \
-    && chmod +x /opt/spare-change/scripts/*.sh \
-    && mkdir -p /home/agent/.claude/skills/groom-agent-ok /home/agent/workspace \
+# spare-change: the venv from app-build, the CLI on PATH, and the gh/git guard
+# wrappers in /opt/spare-change/bin. The wrappers are put first on PATH for
+# login and interactive shells (the agent's), not for the dispatcher process,
+# because mngr itself needs plain git.
+COPY --from=app-build /opt/spare-change/venv /opt/spare-change/venv
+COPY guard/gh guard/git /opt/spare-change/bin/
+COPY guard/profile.sh /etc/profile.d/spare-change-guard.sh
+RUN ln -s /opt/spare-change/venv/bin/spare-change /usr/local/bin/spare-change \
+    && chmod 755 /opt/spare-change/bin/gh /opt/spare-change/bin/git \
+    && printf '\n. /etc/profile.d/spare-change-guard.sh\n' >> /etc/bash.bashrc \
+    && chmod -R a+rX /opt/spare-change \
+    && spare-change --version \
+    && mkdir -p /etc/spare-change /home/agent/.claude/skills/spare-change-triage \
+        /home/agent/workspace /home/agent/.spare-change \
     && chown -R agent:agent /home/agent
 
 USER agent
 WORKDIR /home/agent
-ENV HOME=/home/agent
+ENV HOME=/home/agent \
+    SPARE_CHANGE_CONFIG=/etc/spare-change/config.toml
 
-ENTRYPOINT ["tini","--","/opt/spare-change/scripts/entrypoint.sh"]
+ENTRYPOINT ["tini", "--", "spare-change", "dispatch"]

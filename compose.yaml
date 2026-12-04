@@ -5,10 +5,13 @@ services:
       dockerfile: Containerfile
     image: localhost/spare-change:latest
     env_file: .env
+    environment:
+      SPARE_CHANGE_CONFIG: /etc/spare-change/config.toml
     restart: unless-stopped
     volumes:
       - agent-home:/home/agent
-      - ./skills/groom-agent-ok:/home/agent/.claude/skills/groom-agent-ok:ro,z
+      - ./config.toml:/etc/spare-change/config.toml:ro,z
+      - ./skills/spare-change-triage:/home/agent/.claude/skills/spare-change-triage:ro,z
 
 volumes:
   agent-home:

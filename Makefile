@@ -1,13 +1,17 @@
 CONTAINER ?= podman
 COMPOSE ?= $(CONTAINER) compose
 SVC := spare-change
-SCRIPTS := /opt/spare-change/scripts
+DEV_IMAGE := localhost/spare-change-dev:latest
+DEV_RUN := $(CONTAINER) run --rm --network=none $(DEV_IMAGE)
+EXEC := $(COMPOSE) exec -T $(SVC)
+SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build up down logs status shell test agent seed attach
+.PHONY: help setup build up down restart logs status tick config shell \
+	dev-image test lint fmt shellcheck agent seed attach triage-report
 
 help: ## Show this help
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-8s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
 
 setup: ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env
@@ -22,23 +26,50 @@ up: ## Start the dispatcher container in the background
 down: ## Stop the container and take it down (the volume is kept)
 	$(COMPOSE) down
 
+restart: down up ## Recreate the container (after editing .env or config.toml)
+
 logs: ## Follow the dispatcher logs
 	$(COMPOSE) logs -f --tail=100 $(SVC)
 
-status: ## Run one dispatcher tick inside the running container
-	$(COMPOSE) exec -T $(SVC) bash $(SCRIPTS)/dispatch.sh
+status: ## Show config, usage, decision with reasons, agent state, triage progress
+	$(EXEC) spare-change status
 
-shell: ## Open a shell in the running container
-	$(COMPOSE) exec $(SVC) bash
+tick: ## Run one dispatcher tick now (honours dry_run)
+	$(EXEC) spare-change dispatch --once
 
-test: ## Run the host tests (needs bash and jq)
-	bash tests/test-dispatch.sh
+config: ## Validate config.toml inside the container and print it
+	$(EXEC) spare-change config
+
+shell: ## Open a login shell in the running container (guard wrappers on PATH)
+	$(COMPOSE) exec $(SVC) bash -l
+
+dev-image: ## Build the dev image (pytest, ruff) from the Containerfile
+	$(CONTAINER) build --target dev -t $(DEV_IMAGE) -f Containerfile .
+
+test: dev-image ## Run pytest in the dev container (no network)
+	$(DEV_RUN) uv run --no-sync pytest
+
+lint: dev-image ## Run ruff check and ruff format --check in the dev container
+	$(DEV_RUN) uv run --no-sync ruff check src tests
+	$(DEV_RUN) uv run --no-sync ruff format --check src tests
+
+fmt: dev-image ## Format and autofix src/ and tests/ in place (bind mounts with :z)
+	$(CONTAINER) run --rm --network=none -v $(CURDIR)/src:/src/src:z \
+		-v $(CURDIR)/tests:/src/tests:z $(DEV_IMAGE) \
+		sh -c 'uv run --no-sync ruff format src tests && uv run --no-sync ruff check --fix src tests'
+
+shellcheck: ## Run shellcheck on the shell scripts (piped on stdin, no mounts)
+	@for f in $(SHELL_SCRIPTS); do echo "shellcheck $$f"; \
+		$(CONTAINER) run --rm -i --network=none docker.io/koalaman/shellcheck:stable -s bash - < $$f || exit 1; done
 
 agent: ## Create the mngr agent in the container (needs credentials in .env)
-	$(COMPOSE) exec -T $(SVC) bash $(SCRIPTS)/create-agent.sh
+	$(EXEC) spare-change agent create
 
 seed: ## Send one short prompt so mngr usage has data
-	$(COMPOSE) exec -T $(SVC) bash $(SCRIPTS)/seed-usage.sh
+	$(EXEC) spare-change agent seed
 
 attach: ## Attach to the agent's tmux session (detach with Ctrl-b d)
-	$(COMPOSE) exec $(SVC) bash $(SCRIPTS)/attach.sh
+	$(COMPOSE) exec $(SVC) spare-change agent attach
+
+triage-report: ## List the local triage reports
+	$(EXEC) spare-change task reports
