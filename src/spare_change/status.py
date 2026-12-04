@@ -1,0 +1,109 @@
+"""`spare-change status`: config summary, usage, decision, agent, triage."""
+
+from __future__ import annotations
+
+import time
+from typing import TextIO
+
+from spare_change import events, paths, tasks
+from spare_change.config import Config, config_path
+from spare_change.decide import decide
+from spare_change.dispatcher import RunState, plan_action, secret_state
+from spare_change.mngr import Mngr, MngrError
+from spare_change.usage import UsageError, parse_usage
+
+
+def _ts(epoch) -> str:
+    if epoch is None:
+        return "n/a"
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(epoch)))
+
+
+def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str | None = None,
+           agent_state: str | None = None) -> int:  # fmt: skip
+    mngr = mngr or Mngr()
+    w = out.write
+    d, b, s, a = cfg.dispatcher, cfg.budget, cfg.schedule, cfg.autonomy
+    w("== config\n")
+    w(f"path: {config_path()}\n")
+    w(
+        f"agent: {d.agent_name}  interval: {d.interval_seconds}s"
+        f"  dry_run: {str(d.dry_run).lower()}\n"
+    )
+    w(f"schedule: tz={s.timezone} active_hours={s.active_hours or 'any'}")
+    w(f" pause_until={s.pause_until or 'none'}\n")
+    w(
+        f"budget: start_after_window_elapsed={b.start_after_window_elapsed:g}"
+        f" start_below_window_used={b.start_below_window_used:g}"
+        f" stop_at_window_used={b.stop_at_window_used:g}"
+        f" weekly_pace_margin={b.weekly_pace_margin:g}"
+        f" weekly_ceiling={b.weekly_ceiling:g} max_run_minutes={b.max_run_minutes}"
+        f" max_data_age_minutes={b.max_data_age_minutes} probe_minutes={b.probe_minutes}\n"
+    )
+    w(f"autonomy: mode={a.mode} max_open_draft_prs={a.max_open_draft_prs}")
+    w(f" max_new_prs_per_day={a.max_new_prs_per_day}\n")
+    w(f"method: model={cfg.method.model} require_repro={cfg.method.require_repro}")
+    w(f" one_issue_at_a_time={cfg.method.one_issue_at_a_time}\n")
+    w(f"secrets: CLAUDE_CODE_OAUTH_TOKEN={secret_state('CLAUDE_CODE_OAUTH_TOKEN')}")
+    w(f" GH_TOKEN={secret_state('GH_TOKEN')}\n")
+
+    w("\n== usage\n")
+    reading = None
+    try:
+        text = usage_text if usage_text is not None else mngr.usage()
+        reading = parse_usage(text)
+    except (MngrError, UsageError) as exc:
+        w(f"error: {exc}\n")
+    if reading is not None:
+        w(f"updated_at: {_ts(reading.updated_at)}  is_stale: {str(reading.is_stale).lower()}\n")
+        for label, win in (("5h", reading.five_hour), ("7d", reading.seven_day)):
+            w(
+                f"{label}: used={win.used:g}% resets_at={_ts(win.resets_at)}"
+                f" overage={str(win.overage).lower()}\n"
+            )
+    elif reading is None:
+        w("no claude usage data\n")
+
+    w("\n== agent\n")
+    state = agent_state
+    if state is None:
+        try:
+            state = mngr.state(d.agent_name)
+        except MngrError as exc:
+            w(f"error: {exc}\n")
+            state = "UNKNOWN"
+    run = RunState()
+    w(f"state: {state}  run_started_at: {_ts(run.data.get('started_at'))}")
+    w(f"  probe: {str(bool(run.data.get('probe'))).lower()}\n")
+
+    w("\n== decision\n")
+    now = time.time()
+    dec = decide(reading, cfg, now, run.info(state))
+    m = dec.metrics
+    w(f"decision: {dec.decision}  action: {plan_action(dec.decision, state)}")
+    w(f"  (dry_run={str(d.dry_run).lower()})\n")
+    w(f"reasons: {', '.join(dec.reasons)}\n")
+    if m:
+        w(
+            f"metrics: el5={m['el5']:g} u5={m['u5']:g} open={m['open']}s elw={m['elw']:g}"
+            f" uw={m['uw']:g} age={m['age']}s fresh={str(m['fresh']).lower()}\n"
+        )
+
+    w("\n== triage\n")
+    _, data = tasks.Store.load()
+    cur = data.get("current")
+    w(
+        f"current: {cur['repo']}#{cur['number']} {cur.get('title', '')}\n"
+        if cur
+        else "current: none\n"
+    )
+    for row in tasks.progress(cfg):
+        w(
+            f"{row['repo']}: priority={row['priority']} mode={row['mode']}"
+            f" triaged={row['triaged']} last_done={row['last_done'] or 'n/a'}\n"
+        )
+
+    w("\n== recent events\n")
+    for ev in events.tail(5, paths.events_file()):
+        w(f"{ev.get('ts')} {ev.get('type')} {ev.get('source')}\n")
+    return 0

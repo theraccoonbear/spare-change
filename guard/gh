@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Guard wrapper: checks this gh call against the autonomy mode in config.toml,
+# then runs the real binary (/usr/bin/gh). Installed ahead of /usr/bin on PATH.
+exec /usr/local/bin/spare-change guard gh "$@"

@@ -1,0 +1,193 @@
+"""Command line entry point: `spare-change`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from spare_change import __version__, agent, dispatcher, events, guard, status, tasks
+from spare_change.config import ConfigError, load_config
+
+
+def _load():
+    try:
+        return load_config()
+    except ConfigError as exc:
+        print(f"spare-change: {exc}", file=sys.stderr)
+        return None
+
+
+def _read_usage_arg(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if value == "-":
+        return sys.stdin.read()
+    return Path(value).read_text(encoding="utf-8")
+
+
+def cmd_dispatch(args) -> int:
+    if not args.once:
+        return dispatcher.run_loop()
+    try:
+        usage_text = _read_usage_arg(args.usage_file)
+    except OSError as exc:
+        dispatcher._error(f"cannot read usage file {args.usage_file}: {exc.strerror}", sys.stdout)
+        return 1
+    result = dispatcher.tick(usage_text=usage_text, agent_state=args.agent_state)
+    return 0 if result.ok else 1
+
+
+def cmd_status(args) -> int:
+    cfg = _load()
+    if cfg is None:
+        return 2
+    return status.render(cfg, sys.stdout)
+
+
+def cmd_config(args) -> int:
+    cfg = _load()
+    if cfg is None:
+        return 2
+    print(json.dumps(cfg.model_dump(), indent=2))
+    return 0
+
+
+def cmd_task(args) -> int:
+    cfg = _load()
+    if cfg is None:
+        return 2
+    if args.task_cmd == "next":
+        try:
+            task = tasks.next_task(cfg, warn=lambda m: print(f"warning: {m}", file=sys.stderr))
+        except tasks.TaskError as exc:
+            print(f"spare-change task next: {exc}", file=sys.stderr)
+            return 2
+        if task:
+            print(json.dumps(task, indent=2))
+        return 0
+    if args.task_cmd == "done":
+        try:
+            rec = tasks.mark_done(cfg, args.repo, args.issue, args.report)
+        except tasks.TaskError as exc:
+            print(f"spare-change task done: {exc}", file=sys.stderr)
+            return 2
+        print(f"recorded {args.repo}#{args.issue}: {rec['report']}")
+        return 0
+    if args.task_cmd == "template":
+        _, data = tasks.Store.load()
+        cur = data.get("current") or {}
+        print(tasks.render_template({k: v for k, v in cur.items() if v}), end="")
+        return 0
+    if args.task_cmd == "reports":
+        reports = tasks.list_reports()
+        if not reports:
+            print("no triage reports yet")
+        for p in reports:
+            title = ""
+            try:
+                first = p.read_text(encoding="utf-8").splitlines()[0]
+                title = first.lstrip("# ").strip()
+            except (OSError, IndexError):
+                pass
+            print(f"{p}  {title}")
+        return 0
+    if args.task_cmd == "progress":
+        for row in tasks.progress(cfg):
+            print(json.dumps(row))
+        return 0
+    return 2
+
+
+def cmd_event(args) -> int:
+    try:
+        data = json.loads(args.data) if args.data else {}
+    except ValueError as exc:
+        print(f"spare-change event emit: --data is not JSON: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(data, dict):
+        print("spare-change event emit: --data must be a JSON object", file=sys.stderr)
+        return 2
+    if not events.valid_type(args.type):
+        print(f"spare-change event emit: invalid type '{args.type}'", file=sys.stderr)
+        return 2
+    events.emit(args.type, data, source=args.source)
+    return 0
+
+
+def cmd_agent(args) -> int:
+    cfg = _load()
+    if cfg is None:
+        return 2
+    if args.agent_cmd == "create":
+        return agent.create(cfg)
+    if args.agent_cmd == "seed":
+        return agent.seed(cfg)
+    if args.agent_cmd == "attach":
+        return agent.attach(cfg)
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="spare-change", description=__doc__)
+    p.add_argument("--version", action="version", version=f"spare-change {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    d = sub.add_parser("dispatch", help="run the dispatcher loop, or one tick with --once")
+    d.add_argument("--once", action="store_true", help="run a single tick and exit")
+    d.add_argument("--usage-file", help="read usage JSON from this file ('-' for stdin)")
+    d.add_argument("--agent-state", help="use this agent state instead of `mngr list`")
+    d.set_defaults(func=cmd_dispatch)
+
+    s = sub.add_parser("status", help="config, usage, decision, agent and triage progress")
+    s.set_defaults(func=cmd_status)
+
+    c = sub.add_parser("config", help="validate the config and print it as JSON")
+    c.set_defaults(func=cmd_config)
+
+    t = sub.add_parser("task", help="work selection for the agent")
+    tsub = t.add_subparsers(dest="task_cmd", required=True)
+    tsub.add_parser("next", help="print the next issue to triage as JSON; nothing when done")
+    td = tsub.add_parser("done", help="record a finished triage report")
+    td.add_argument("--repo", required=True)
+    td.add_argument("--issue", required=True, type=int)
+    td.add_argument("--report", required=True)
+    tsub.add_parser("template", help="print the report template for the current task")
+    tsub.add_parser("reports", help="list triage reports")
+    tsub.add_parser("progress", help="per-repo triage progress as JSON lines")
+    t.set_defaults(func=cmd_task)
+
+    e = sub.add_parser("event", help="event log")
+    esub = e.add_subparsers(dest="event_cmd", required=True)
+    ee = esub.add_parser("emit", help="append one event to events.jsonl")
+    ee.add_argument("type")
+    ee.add_argument("--data", default="{}", help="JSON object")
+    ee.add_argument("--source", default="cli")
+    e.set_defaults(func=cmd_event)
+
+    a = sub.add_parser("agent", help="agent lifecycle")
+    asub = a.add_subparsers(dest="agent_cmd", required=True)
+    asub.add_parser("create", help="create the mngr agent (does not attach)")
+    asub.add_parser("seed", help="send one short prompt so mngr usage has data")
+    asub.add_parser("attach", help="attach to the agent's tmux session")
+    a.set_defaults(func=cmd_agent)
+
+    g = sub.add_parser("guard", help="check a gh or git call, then exec the real binary")
+    g.add_argument("tool", choices=sorted(guard.REAL))
+    g.add_argument("args", nargs=argparse.REMAINDER)
+    g.set_defaults(func=lambda a: guard.run_guard(a.tool, a.args))
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    # Guard calls bypass argparse so that gh/git flags pass through untouched.
+    if len(argv) >= 2 and argv[0] == "guard" and argv[1] in guard.REAL:
+        return guard.run_guard(argv[1], argv[2:])
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

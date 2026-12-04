@@ -1,0 +1,280 @@
+"""Event log, dispatcher run state, decision event dedupe, status and agent args."""
+
+from __future__ import annotations
+
+import io
+import json
+import stat
+from pathlib import Path
+
+import pytest
+
+from spare_change import agent, dispatcher, events, paths, status
+from spare_change.config import parse_config
+
+FX = Path(__file__).resolve().parent / "fixtures"
+NOW = 1_796_400_000.0
+
+
+def usage(u5=10.0, open5=600, uw=10.0, elw=50.0, age=0, now=NOW):
+    week = 7 * 24 * 3600
+    return json.dumps(
+        {
+            "now": now,
+            "sources": [
+                {
+                    "source": "claude",
+                    "updated_at": now - age,
+                    "is_stale": False,
+                    "five_hour": {
+                        "used_percentage": u5,
+                        "resets_at": now + open5,
+                        "window_seconds": 18000,
+                    },
+                    "seven_day": {
+                        "used_percentage": uw,
+                        "resets_at": now + week * (1 - elw / 100),
+                        "window_seconds": week,
+                    },
+                }
+            ],
+        }
+    )
+
+
+# --- events ------------------------------------------------------------------------
+
+
+def test_emit_shape(events_lines):
+    ev = events.emit("task.picked", {"repo": "o/r"}, source="cli")
+    assert set(ev) == {"ts", "type", "source", "data"}
+    assert events_lines() == [ev]
+    assert ev["ts"].endswith("Z")
+
+
+def test_emit_rejects_bad_type():
+    with pytest.raises(ValueError):
+        events.emit("Bad Type")
+
+
+def test_redaction(monkeypatch, events_lines):
+    monkeypatch.setenv("GH_TOKEN", "plain-secret-value-123")
+    events.emit(
+        "error",
+        {
+            "a": "sk-ant-oat01-abcdef",
+            "b": "github_pat_11ABC_def",
+            "c": "ghp_" + "x" * 30,
+            "d": "https://user:pw@github.com/o/r",
+            "e": "plain-secret-value-123",
+        },
+    )
+    text = json.dumps(events_lines())
+    for leak in ("sk-ant-oat", "github_pat_", "ghp_", "user:pw", "plain-secret-value-123"):
+        assert leak not in text
+
+
+def test_rotation(monkeypatch):
+    monkeypatch.setattr(events, "MAX_BYTES", 200)
+    for i in range(20):
+        events.emit("error", {"i": i, "pad": "x" * 50})
+    path = paths.events_file()
+    assert path.exists()
+    assert path.with_name("events.jsonl.1").exists()
+    assert not path.with_name(f"events.jsonl.{events.KEEP + 1}").exists()
+    assert path.stat().st_size < 400
+
+
+def test_cli_event_emit(run_cli, events_lines):
+    rc, _, _ = run_cli("event", "emit", "task.note", "--data", '{"msg": "hi"}', "--source", "agent")
+    assert rc == 0
+    assert events_lines()[-1]["data"] == {"msg": "hi"}
+    assert events_lines()[-1]["source"] == "agent"
+    rc, _, err = run_cli("event", "emit", "x", "--data", "[1]")
+    assert rc == 2
+    assert "JSON object" in err
+    rc, _, err = run_cli("event", "emit", "x", "--data", "{nope")
+    assert rc == 2
+
+
+# --- dispatcher --------------------------------------------------------------------
+
+
+def run_tick(cfg_dict=None, text=None, state="STOPPED", mngr=None, now=None):
+    cfg = parse_config(cfg_dict or {})
+    out = io.StringIO()
+    res = dispatcher.tick(
+        cfg, mngr, usage_text=text or usage(), agent_state=state, now=now, out=out
+    )
+    return res, out.getvalue()
+
+
+def test_decision_event_only_on_change(events_lines):
+    run_tick()
+    run_tick()
+    decisions = [e for e in events_lines() if e["type"] == "dispatcher.decision"]
+    assert len(decisions) == 1
+    assert decisions[0]["data"]["decision"] == "START"
+    assert decisions[0]["data"]["reasons"] == ["start_ok"]
+    run_tick(text=usage(u5=90))
+    decisions = [e for e in events_lines() if e["type"] == "dispatcher.decision"]
+    assert len(decisions) == 2
+
+
+def test_decision_heartbeat_hourly(events_lines, monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(dispatcher.time, "time", lambda: clock["t"])
+    run_tick()
+    clock["t"] += 3599
+    run_tick()
+    clock["t"] += 2
+    run_tick()
+    assert len([e for e in events_lines() if e["type"] == "dispatcher.decision"]) == 2
+
+
+def test_log_line_has_reasons():
+    res, out = run_tick(text=usage(open5=7200))
+    assert res.ok
+    assert " decision=STOP " in out
+    assert " reasons=window_not_near_reset " in out
+    assert " dry_run=true " in out
+
+
+class RecordingMngr:
+    def __init__(self):
+        self.calls = []
+
+    def start(self, name, msg):
+        self.calls.append(("start", name))
+
+    def stop(self, name):
+        self.calls.append(("stop", name))
+
+
+def test_live_start_records_run_and_event(events_lines):
+    m = RecordingMngr()
+    res, _ = run_tick({"dispatcher": {"dry_run": False}}, mngr=m)
+    assert res.action == "start"
+    assert m.calls == [("start", "spare-change")]
+    run = json.loads((paths.state_dir() / "run.json").read_text())
+    assert run["started_at"] == NOW
+    assert run["probe"] is False
+    started = [e for e in events_lines() if e["type"] == "agent.started"]
+    assert started[0]["data"]["reasons"] == ["start_ok"]
+
+
+def test_run_time_cap_stop_then_cooldown(events_lines):
+    m = RecordingMngr()
+    live = {"dispatcher": {"dry_run": False}}
+    run_tick(live, mngr=m)
+    later = NOW + 121 * 60
+    res, out = run_tick(live, text=usage(now=later), state="RUNNING", mngr=m, now=later)
+    assert res.action == "stop"
+    assert "run_time_cap" in out
+    stopped = [e for e in events_lines() if e["type"] == "agent.stopped"]
+    assert "run_time_cap" in stopped[0]["data"]["reasons"]
+    run = json.loads((paths.state_dir() / "run.json").read_text())
+    assert run["cap_until"] == later + 600
+    res, out = run_tick(live, text=usage(now=later + 60), state="STOPPED", mngr=m, now=later + 60)
+    assert res.decision == "KEEP"
+    assert "reasons=run_time_cap" in out
+
+
+def test_observed_running_agent_gets_run_start():
+    run_tick(state="RUNNING")
+    run = json.loads((paths.state_dir() / "run.json").read_text())
+    assert run["started_at"] == NOW
+    assert run["observed"] is True
+
+
+def test_observed_stop_clears_run(events_lines):
+    run_tick(state="RUNNING")
+    run_tick(state="STOPPED")
+    stopped = [e for e in events_lines() if e["type"] == "agent.stopped"]
+    assert stopped[0]["data"]["reasons"] == ["observed_not_running"]
+
+
+def test_stale_probe_records_last_probe():
+    m = RecordingMngr()
+    stale = usage(open5=-600, age=3 * 3600)
+    res, out = run_tick({"dispatcher": {"dry_run": False}}, text=stale, mngr=m)
+    assert res.action == "start"
+    assert "stale_probe" in out
+    run = json.loads((paths.state_dir() / "run.json").read_text())
+    assert run["probe"] is True
+    assert run["last_probe_at"] == NOW
+
+
+def test_running_states_are_stopped():
+    for state in ("RUNNING", "WAITING", "RUNNING_BACKGROUND"):
+        assert dispatcher.plan_action("STOP", state) == "stop"
+    assert dispatcher.plan_action("STOP", "RUNNING_UNKNOWN_AGENT_TYPE") == "none"
+
+
+def test_error_event_deduped(events_lines):
+    out = io.StringIO()
+    for _ in range(3):
+        dispatcher.tick(parse_config({}), usage_text="{", agent_state="STOPPED", out=out)
+    assert len([e for e in events_lines() if e["type"] == "error"]) == 1
+    assert out.getvalue().count("decision=ERROR") == 3
+
+
+def test_write_mngr_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("MNGR_HOST_DIR", str(tmp_path / "mngr"))
+    p = dispatcher.write_mngr_config()
+    assert p == tmp_path / "mngr" / "profiles" / "spare-change" / "settings.toml"
+    assert 'update_policy = "NEVER"' in p.read_text()
+    (tmp_path / "mngr" / "config.toml").write_text('profile = "other"\n')
+    assert dispatcher.write_mngr_config().parent.name == "other"
+
+
+def test_startup_summary_redacts(monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-secretvalue")
+    dispatcher.startup_summary(parse_config({}))
+    out = capsys.readouterr().out
+    assert "sk-ant-oat" not in out
+    assert "CLAUDE_CODE_OAUTH_TOKEN=set(" in out
+    assert "GH_TOKEN=unset" in out
+
+
+# --- status and agent ----------------------------------------------------------------
+
+
+def test_status_render():
+    cfg = parse_config({"repos": [{"name": "o/r"}]})
+    out = io.StringIO()
+    text = (FX / "real-snapshot.json").read_text()
+    assert status.render(cfg, out, usage_text=text, agent_state="MISSING") == 0
+    s = out.getvalue()
+    for section in ("== config", "== usage", "== agent", "== decision", "== triage"):
+        assert section in s
+    assert "reasons:" in s
+    assert "o/r: priority=1 mode=triage triaged=0" in s
+
+
+def test_agent_create_args_pass_tokens_by_name():
+    cfg = parse_config({"method": {"model": "sonnet"}})
+    env = {
+        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x",
+        "GH_TOKEN": "ghp_y",
+        "SPARE_CHANGE_CONFIG": "/c",
+    }
+    args = agent.create_args(cfg, env)
+    joined = " ".join(args)
+    assert "sk-ant" not in joined
+    assert "ghp_" not in joined
+    for var in ("CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "SPARE_CHANGE_CONFIG"):
+        assert f"--pass-env {var}" in joined
+    assert args[-3:] == ["--", "--model", "sonnet"]
+    assert "spare-change-triage" in args[args.index("--message") + 1]
+    assert f"PATH={agent.AGENT_PATH}" in args
+    no_gh = agent.create_args(cfg, {"CLAUDE_CODE_OAUTH_TOKEN": "x"})
+    assert "GH_TOKEN" not in no_gh
+
+
+def test_wrappers_call_guard():
+    root = Path(__file__).resolve().parent.parent
+    for tool in ("gh", "git"):
+        p = root / "guard" / tool
+        assert p.stat().st_mode & stat.S_IXUSR
+        assert f"spare-change guard {tool}" in p.read_text()

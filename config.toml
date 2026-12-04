@@ -1,0 +1,123 @@
+# Spare Change configuration. Secrets do not belong here: CLAUDE_CODE_OAUTH_TOKEN
+# and GH_TOKEN stay in .env. This file is mounted read-only into the container at
+# /etc/spare-change/config.toml (override with env SPARE_CHANGE_CONFIG).
+# Check it with `make config`. The dispatcher re-reads it every tick; run
+# `make restart` after editing so the container sees the new file.
+#
+# Every setting says how it is enforced:
+#   dispatcher         the Python dispatcher acts on it (start/stop decisions)
+#   guard              the gh/git wrappers deny calls that break it
+#   agent instruction  the agent is told; nothing technical stops it
+
+[dispatcher]
+# Agent that mngr manages and the dispatcher starts and stops. [dispatcher]
+agent_name = "spare-change"
+# Seconds between dispatcher ticks. [dispatcher]
+interval_seconds = 300
+# true: log the decision and never start or stop the agent. Env DRY_RUN
+# (true/false) overrides this. [dispatcher]
+dry_run = true
+
+[schedule]
+# Time zone for active_hours and pause_until. [dispatcher]
+timezone = "America/Chicago"
+# Local times the agent may run, as "HH:MM-HH:MM" (24-hour). A range may wrap
+# midnight ("22:00-06:00"). Empty means any time. Outside these hours a running
+# agent is stopped. [dispatcher]
+active_hours = []
+# Pause until this date ("2026-12-24", midnight at the start of that day) or
+# datetime ("2026-12-24T08:00"), in timezone. Empty means not paused. A running
+# agent is stopped while paused. [dispatcher]
+pause_until = ""
+
+[budget]
+# Start only after more than this percent of the 5-hour window has elapsed;
+# stop once a new window is not that far along. [dispatcher]
+start_after_window_elapsed = 90
+# Start only while 5-hour usage is below this percent. [dispatcher]
+start_below_window_used = 80
+# Stop when 5-hour usage reaches this percent, even mid-window. [dispatcher]
+stop_at_window_used = 95
+# Weekly headroom required to start: weekly used must be below
+# elapsed * (1 - margin * (100 - elapsed) / 100). Stop when weekly used is
+# above weekly elapsed. [dispatcher]
+weekly_pace_margin = 0.30
+# Never start at or above this weekly used percent; stop above it. [dispatcher]
+weekly_ceiling = 70
+# Stop a run that has lasted longer than this; no new start until that 5-hour
+# window resets. [dispatcher]
+max_run_minutes = 120
+# Usage data older than this (or flagged stale by mngr) is stale; see the
+# stale-data rule in README. [dispatcher]
+max_data_age_minutes = 30
+# A run started on stale data (a probe) is stopped if it has produced no fresh
+# usage data after this many minutes. [dispatcher]
+probe_minutes = 10
+
+[autonomy]
+# What the agent may do on GitHub: "triage" (read only, reports stay local),
+# "comment" (also comment on issues and PRs) or "draft-pr" (also push branches
+# and open draft PRs). Must not exceed any repo's max_mode. [guard]
+mode = "triage"
+# draft-pr mode: no new PR while this many own draft PRs are open. [guard]
+max_open_draft_prs = 3
+# draft-pr mode: at most this many new PRs per UTC day. [guard]
+max_new_prs_per_day = 2
+
+[method]
+# Claude Code model, passed as `-- --model MODEL` on `spare-change agent create`.
+# Applies to newly created agents only. [dispatcher]
+model = "sonnet"
+# Bugs need a reproduction (failing test or exact steps) before a fix.
+# [agent instruction]
+require_repro = true
+# Work on one issue at a time: `spare-change task next` keeps returning the
+# current issue until `task done`. Only true is implemented; false is reserved.
+# [dispatcher]
+one_issue_at_a_time = true
+
+# Repos the agent works on. All open issues are triaged; the label marks issues
+# the owner has approved for draft-PR work later.
+#   name          owner/repo
+#   label         opt-in label for work beyond triage [agent instruction]
+#   mode          this repo's mode; effective mode = min(autonomy.mode, mode) [guard]
+#   max_mode      highest mode this repo may ever use; config fails to load if
+#                 mode or autonomy.mode exceeds it [guard]
+#   priority      lower numbers are triaged first [dispatcher]
+#   test_command  how to run the repo's tests, if known [agent instruction]
+#   notes         context for the agent [agent instruction]
+
+[[repos]]
+name = "theraccoonbear/exprforge"
+label = "agent-ok"
+mode = "triage"
+max_mode = "draft-pr"
+priority = 1
+notes = ""
+
+[[repos]]
+name = "theraccoonbear/FunBunRun"
+label = "agent-ok"
+mode = "triage"
+max_mode = "draft-pr"
+priority = 1
+notes = ""
+
+[[repos]]
+name = "theraccoonbear/Simcockify"
+label = "agent-ok"
+mode = "triage"
+max_mode = "draft-pr"
+priority = 2
+notes = ""
+
+[[repos]]
+name = "theraccoonbear/Super-Spaceguy-Shooter"
+label = "agent-ok"
+mode = "triage"
+max_mode = "triage"
+priority = 3
+notes = """\
+Large backlog. Written in BASIC. Needs close owner involvement before any work \
+beyond triage. Has its own label scheme (tier:*, hygiene, someday); triage must \
+suggest labels from that scheme."""
