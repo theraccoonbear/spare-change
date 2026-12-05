@@ -12,6 +12,8 @@ services:
       - agent-home:/home/agent
       - ./config.toml:/etc/spare-change/config.toml:ro,z
       - ./skills/spare-change-triage:/home/agent/.claude/skills/spare-change-triage:ro,z
+      # Quota recorded by host/statusline-recorder.sh. `make up` creates the dir.
+      - ${HOME}/.local/state/spare-change/host-usage:/var/lib/spare-change/host-usage:ro,z
 
 volumes:
   agent-home:

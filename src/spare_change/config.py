@@ -145,6 +145,14 @@ class BudgetConfig(_Strict):
         return self
 
 
+DEFAULT_HOST_USAGE_FILE = "/var/lib/spare-change/host-usage/latest.json"
+
+
+class UsageConfig(_Strict):
+    # Quota recorded by the host Claude Code status line; "" disables it.
+    host_usage_file: str = DEFAULT_HOST_USAGE_FILE
+
+
 class AutonomyConfig(_Strict):
     mode: Mode = "triage"
     max_open_draft_prs: int = Field(3, ge=0)
@@ -191,6 +199,7 @@ class Config(_Strict):
     dispatcher: DispatcherConfig = Field(default_factory=DispatcherConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    usage: UsageConfig = Field(default_factory=UsageConfig)
     autonomy: AutonomyConfig = Field(default_factory=AutonomyConfig)
     method: MethodConfig = Field(default_factory=MethodConfig)
     repos: list[RepoConfig] = Field(default_factory=list)

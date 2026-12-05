@@ -48,11 +48,21 @@ weekly_ceiling = 70
 # window resets. [dispatcher]
 max_run_minutes = 120
 # Usage data older than this (or flagged stale by mngr) is stale; see the
-# stale-data rule in README. [dispatcher]
+# stale-data rule in README. Applies to both usage sources. [dispatcher]
 max_data_age_minutes = 30
-# A run started on stale data (a probe) is stopped if it has produced no fresh
-# usage data after this many minutes. [dispatcher]
+# A run started on stale data whose 5-hour window is still open (a probe) is
+# stopped if it has produced no fresh usage data after this many minutes.
+# A stale reading whose 5-hour window has already reset never starts the agent.
+# [dispatcher]
 probe_minutes = 10
+
+[usage]
+# Quota recorded by the host Claude Code status line
+# (host/statusline-recorder.sh). The dispatcher uses whichever reading is newer,
+# this file or `mngr usage`. compose.yaml mounts the host dir
+# ~/.local/state/spare-change/host-usage here read-only. "" disables it.
+# [dispatcher]
+host_usage_file = "/var/lib/spare-change/host-usage/latest.json"
 
 [autonomy]
 # What the agent may do on GitHub: "triage" (read only, reports stay local),

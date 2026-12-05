@@ -61,6 +61,8 @@ technical stops it). Unknown keys are errors, so typos do not pass silently.
   active hours or while paused, a running agent is stopped.
 - `[budget]`: the thresholds described in the next section, plus
   `max_data_age_minutes` and `probe_minutes` for stale data.
+- `[usage]`: `host_usage_file`, the host recorder's file inside the container
+  (default `/var/lib/spare-change/host-usage/latest.json`); `""` disables it.
 - `[autonomy]`: `mode` is `triage` < `comment` < `draft-pr`;
   `max_open_draft_prs` and `max_new_prs_per_day` apply in draft-pr mode.
 - `[method]`: `model` is passed to Claude Code as `-- --model MODEL` when the
@@ -77,9 +79,21 @@ editor replaces it instead of writing in place.
 
 ## How decisions work
 
-Every `interval_seconds` the dispatcher reads `mngr usage --format json` (with
-`--stale-after` set to `max_data_age_minutes`) and the agent state, then
-decides START, STOP or KEEP, each with machine-readable reason codes.
+Every `interval_seconds` the dispatcher reads the quota and the agent state,
+then decides START, STOP or KEEP, each with machine-readable reason codes.
+The quota comes from two sources, and the reading with the newest
+`updated_at` wins:
+
+- `mngr`: `mngr usage --format json` (with `--stale-after` set to
+  `max_data_age_minutes`), refreshed while a mngr-managed agent runs.
+- `host`: `latest.json` from the host status-line recorder (see "Host quota
+  recorder" below), refreshed while the owner uses Claude Code interactively
+  on the host.
+
+The winning source is shown as `src=mngr|host` in the tick line, in the
+`dispatcher.decision` event metrics and in `make status`. A missing host file
+is ignored; an unreadable or malformed one is ignored and reported once as an
+`error` event.
 
 The core is the mngr cron recipe from the original handoff, with u5/el5 the
 5-hour used/elapsed percentages and uw/elw the weekly ones:
@@ -102,16 +116,17 @@ Extensions:
 | `weekly_ceiling` | uw > `weekly_ceiling`: STOP; uw >= it: no START |
 | `run_time_cap` | the current run is longer than `max_run_minutes`: STOP, and no START until that 5-hour window resets |
 | `stale_data` | the reading is stale (added to every decision on stale data) |
-| `stale_projected`, `stale_probe` | START on stale data as a probe (below) |
-| `probe_running`, `probe_timeout`, `probe_cooldown` | probe bookkeeping (below) |
-| `nodata` | `mngr usage` has no Claude data yet: nothing is done |
+| `stale_projected` | START on stale data as a probe (below) |
+| `window_unknown` | stale reading whose 5-hour window has reset: KEEP, no START (below) |
+| `probe_running`, `probe_timeout` | probe bookkeeping (below) |
+| `nodata` | neither source has Claude data yet: nothing is done |
 | `start_ok` | START on fresh data |
 
 ### The stale-data rule
 
-Usage data only refreshes while a mngr-managed agent runs, so while the agent
-is stopped the data is nearly always stale, and waiting for fresh data before
-starting would deadlock. A reading is fresh when `now - updated_at` is at most
+mngr usage only refreshes while a mngr-managed agent runs, and the host file
+only while the owner uses Claude Code on the host, so while the agent is
+stopped the data is often stale. A reading is fresh when `now - updated_at` is at most
 `max_data_age_minutes` and mngr does not flag it `is_stale`. Two facts make
 stale readings usable:
 
@@ -130,17 +145,19 @@ The rule for a stale reading:
   probe (`stale_projected`). Within a tick or two the running agent refreshes
   the data and the fresh rules (for example `window_used_cap`) apply.
 - If the reading's 5-hour window has already reset, the current window is
-  unknown (it starts at the next use). A stopped agent may START as a probe
-  (`stale_probe`) at most once per 5-hour window length (`probe_cooldown`
-  otherwise). The probe produces a fresh reading with the current window's
-  reset time, after which the normal rules decide.
-- A probe that still has no fresh data after `probe_minutes` is stopped
-  (`probe_timeout`). A normal run whose stale window has reset is stopped by
+  unknown. A stopped agent is not started (KEEP, `window_unknown`). Starting
+  it would open a new 5-hour window at an arbitrary time and shift the
+  owner's own window schedule, which defeats the point of only using quota
+  that would otherwise expire. The next fresher reading ends this state:
+  usually the host recorder, as soon as the owner uses Claude Code on the
+  host. A running agent whose stale window has reset is stopped by
   `window_reset`.
+- A probe that still has no fresh data after `probe_minutes` is stopped
+  (`probe_timeout`); until then it is left running (`probe_running`).
 
-The cost of a probe is a few minutes of agent work, and if no 5-hour window
-was active it starts one at that moment. The code is in
-`src/spare_change/decide.py` and is covered by `tests/test_decide.py`.
+The cost of a probe is a few minutes of agent work inside a 5-hour window
+that is already open. The code is in `src/spare_change/decide.py` and is
+covered by `tests/test_decide.py` and `tests/test_host_usage.py`.
 
 ### From decision to action
 
@@ -153,10 +170,75 @@ current run's start time and probe state are kept in
 Each tick prints one `key=value` line, for example:
 
 ```
-timestamp=... decision=STOP state=MISSING action=none dry_run=true reasons=window_not_near_reset,stale_data el5=61.3 u5=7 open=6960 elw=36.2 uw=7 age=1296
+timestamp=... decision=STOP state=MISSING action=none dry_run=true reasons=window_not_near_reset,stale_data el5=61.3 u5=7 open=6960 elw=36.2 uw=7 age=1296 src=mngr
 ```
 
 Failing ticks print a `decision=ERROR` line and the loop continues.
+
+## Host quota recorder
+
+`host/statusline-recorder.sh` runs on the host as the Claude Code
+`statusLine` command. Claude Code pipes a JSON payload to it on every status
+line render; on Pro/Max plans that payload has a `rate_limits` object after
+the session's first API response.
+
+What it records: only the `rate_limits` object (`five_hour` and `seven_day`,
+each with `used_percentage` and `resets_at` in epoch seconds), plus the
+record time:
+
+```
+{"source":"host-statusline","updated_at":<epoch>,"rate_limits":{...}}
+```
+
+Nothing else from the payload is written: no session id, paths or costs.
+
+Where: `~/.local/state/spare-change/host-usage/latest.json`, written
+atomically (temp file in the same dir, then rename) with mode 644.
+`compose.yaml` mounts that dir read-only at `/var/lib/spare-change/host-usage`
+(with `:z`, which relabels only this dedicated dir); `make up` creates it.
+
+When it writes: only when both windows have a `resets_at` (Claude Code drops a
+window from the payload once it resets), the values differ from the recorded
+ones (so re-rendering an idle session does not make old numbers look fresh),
+and they are not older than the recorded ones (an earlier 5-hour window, or
+the same window with a lower used percentage, is skipped). Recording errors
+are swallowed, and without `jq` nothing is recorded.
+
+Output: if `SPARE_CHANGE_STATUSLINE_NEXT` is set, it runs as a shell command
+with the same payload on stdin, and its output and exit status are passed
+through. Otherwise `~/.config/spare-change/statusline-next.sh`, if
+executable, runs the same way. Otherwise the model's display name is printed.
+To keep an existing status line, put its command in that file (or the env
+var) and point `statusLine` at the recorder.
+
+Install: in `~/.claude/settings.json` set
+
+```json
+"statusLine": {
+  "type": "command",
+  "command": "/path/to/spare-change/host/statusline-recorder.sh"
+}
+```
+
+The file appears at the next status line render of an interactive session.
+
+Uninstall: remove the `statusLine` key from `~/.claude/settings.json` (or put
+back the previous one), for example
+
+```
+jq 'del(.statusLine)' ~/.claude/settings.json > ~/.claude/settings.json.new \
+  && mv ~/.claude/settings.json.new ~/.claude/settings.json
+```
+
+or restore the backup made at install time:
+
+```
+cp ~/.claude/settings.json.bak-spare-change-<timestamp> ~/.claude/settings.json
+```
+
+Then delete `~/.local/state/spare-change/host-usage` if wanted, and set
+`host_usage_file = ""` in `config.toml` (or leave it; a missing file is
+ignored).
 
 ## Triage work loop
 
@@ -194,7 +276,7 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 
 | Make target | Runs |
 | --- | --- |
-| `make up`, `down`, `restart`, `build`, `logs` | compose lifecycle |
+| `make up`, `down`, `restart`, `build`, `logs` | compose lifecycle (`up` also creates the host usage dir) |
 | `make status` | `spare-change status`: config (secrets shown only as set/unset), usage, decision with reasons, agent state, triage progress |
 | `make tick` | `spare-change dispatch --once`, one tick now |
 | `make config` | `spare-change config`, validate and print the config |
@@ -202,7 +284,7 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make triage-report` | `spare-change task reports` |
 | `make shell` | a login shell in the container (guard wrappers on PATH) |
 | `make test`, `lint`, `fmt` | pytest, ruff check plus ruff format --check, ruff format plus autofix |
-| `make shellcheck` | shellcheck on the remaining shell scripts |
+| `make shellcheck` | shellcheck on the shell scripts, including the host recorder |
 
 The container runs `tini -- spare-change dispatch`, which loops and exits
 promptly on SIGTERM.
@@ -236,12 +318,19 @@ promptly on SIGTERM.
 
 ## Limits
 
-- Stale data: usage refreshes only while a mngr agent runs, and does not see
-  interactive Claude use on other machines until an agent reports again. The
-  stale-data rule above bounds the risk but cannot remove it.
-- First run: until a mngr-managed agent has run once, `mngr usage` has no
-  sources and every tick logs `decision=NODATA`. Use `make agent` and
-  `make seed`.
+- Stale data: usage refreshes only while a mngr agent runs or the owner uses
+  Claude Code on this host. Use on other machines or on claude.ai is not seen
+  until one of those reports again. The stale-data rule above bounds the risk
+  but cannot remove it. After a 5-hour window resets with no fresher reading,
+  the agent waits (`window_unknown`) until one arrives.
+- The host recorder stamps `updated_at` when it writes, not when Claude Code
+  received the numbers. The write rules above keep a re-rendered idle session
+  from refreshing old data, but a first render of a long-idle session can
+  still record older numbers as new if they differ from the file.
+- First run: until a mngr-managed agent has run once or the host recorder has
+  written its file, there is no reading and every tick logs
+  `decision=NODATA`. Use `make agent` and `make seed`, or use Claude Code on
+  the host.
 - The guard is bypassable (see above); the token scope is the real limit.
 - `model` applies when the agent is created. mngr stores the agent command, so
   it should persist across stop and start; that has been read in the mngr
@@ -272,6 +361,8 @@ For readers who know pip but not uv:
   `guard.py`, `tasks.py`, `status.py`, `agent.py`, `paths.py`.
 - `tests/`: pytest suite and JSON fixtures.
 - `guard/`: the gh/git wrapper scripts and the PATH snippet for shells.
+- `host/`: scripts that run on the host, not in the container
+  (`statusline-recorder.sh`).
 - `skills/spare-change-triage/SKILL.md`: the agent's instructions.
 - `config.toml`, `.env.example`, `Containerfile`, `compose.yaml`, `Makefile`.
 - `docs/ROADMAP.md`: notes on what comes next.

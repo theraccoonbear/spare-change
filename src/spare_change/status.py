@@ -10,7 +10,7 @@ from spare_change.config import Config, config_path
 from spare_change.decide import decide
 from spare_change.dispatcher import RunState, plan_action, secret_state
 from spare_change.mngr import Mngr, MngrError
-from spare_change.usage import UsageError, parse_usage
+from spare_change.usage import UsageError, merge, parse_usage, read_host
 
 
 def _ts(epoch) -> str:
@@ -48,17 +48,29 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     w(f" GH_TOKEN={secret_state('GH_TOKEN')}\n")
 
     w("\n== usage\n")
-    reading = None
+    reading = mngr_reading = None
     try:
         text = (
             usage_text
             if usage_text is not None
             else mngr.usage(cfg.budget.max_data_age_minutes * 60)
         )
-        reading = parse_usage(text)
+        mngr_reading = parse_usage(text)
     except (MngrError, UsageError) as exc:
         w(f"error: {exc}\n")
+    host_path = cfg.usage.host_usage_file
+    host, host_err = read_host(host_path)
+    reading = merge(mngr_reading, host)
+    w(f"mngr: updated_at={_ts(mngr_reading.updated_at) if mngr_reading else 'none'}\n")
+    if not host_path:
+        w("host: disabled\n")
+    elif host_err:
+        w(f"host: ignored ({host_err})\n")
+    else:
+        seen = f"updated_at={_ts(host.updated_at)}" if host else "no file yet"
+        w(f"host: {seen}  file={host_path}\n")
     if reading is not None:
+        w(f"source: {reading.source}\n")
         w(f"updated_at: {_ts(reading.updated_at)}  is_stale: {str(reading.is_stale).lower()}\n")
         for label, win in (("5h", reading.five_hour), ("7d", reading.seven_day)):
             w(
@@ -90,7 +102,7 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     if m:
         w(
             f"metrics: el5={m['el5']:g} u5={m['u5']:g} open={m['open']}s elw={m['elw']:g}"
-            f" uw={m['uw']:g} age={m['age']}s fresh={str(m['fresh']).lower()}\n"
+            f" uw={m['uw']:g} age={m['age']}s fresh={str(m['fresh']).lower()} src={m['src']}\n"
         )
 
     w("\n== triage\n")

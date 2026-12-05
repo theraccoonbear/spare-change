@@ -44,6 +44,10 @@ RUN uv sync --frozen --no-dev --no-editable
 # Dev stage: runs tests and lint with no network and no bind mounts.
 FROM ${BASE_IMAGE} AS dev
 COPY --from=uv /uv /usr/local/bin/
+# jq: the host status-line recorder (host/) is tested here too.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
@@ -56,6 +60,7 @@ COPY README.md config.toml ./
 COPY src/ src/
 COPY tests/ tests/
 COPY guard/ guard/
+COPY host/ host/
 CMD ["uv", "run", "--no-sync", "pytest"]
 
 FROM ${BASE_IMAGE}

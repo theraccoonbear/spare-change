@@ -22,10 +22,13 @@ Extensions, each with a reason code:
     window_used_high      5h used >= start_below_window_used: no START (KEEP)
     weekly_pace_margin    weekly used is not under the margin pace line (KEEP)
 
+Sources. The reading is the newer of two: mngr usage (refreshed while a mngr
+agent runs) and the host status-line recorder (refreshed while the owner uses
+Claude Code interactively on the host). See usage.merge.
+
 Stale data. A reading is fresh when its age (now - updated_at) is at most
-max_data_age_minutes and mngr does not flag it is_stale. Usage only refreshes
-while a mngr agent runs, so a stopped agent nearly always sees stale data. Two
-facts make stale data usable:
+max_data_age_minutes and mngr does not flag it is_stale. A stopped agent often
+sees stale data. Two facts make stale data usable:
 
     1. Time fields never go stale. Elapsed percentage and seconds until reset
        follow from resets_at and the clock (Window.project).
@@ -39,17 +42,16 @@ The rule, for a stale reading:
        lower-bound used values. Reason stale_data is always added.
     b. If the stale reading's 5h window is still open (resets_at > now) and all
        rules pass, START as a probe (stale_projected). The agent refreshes the
-       data within a tick or two, then the fresh STOP rules apply.
+       data within a tick or two, then the fresh STOP rules apply. While the
+       probe runs on still-stale data the decision is KEEP (probe_running).
     c. If the stale reading's 5h window has already reset, nothing is known
-       about the current 5h window (it starts at the next use). A stopped agent
-       may START as a probe (stale_probe) at most once per 5h window length
-       (probe_cooldown otherwise). The probe yields a fresh reading with the
-       current window's resets_at, after which rule (b) or fresh data applies.
-       Without this the dispatcher would wait forever for data that only a
-       running agent can produce.
+       about the current 5h window. A stopped agent is not started
+       (KEEP, window_unknown): starting it could open a new 5h window at an
+       arbitrary time and shift the owner's own window schedule. A fresher
+       reading, from either source, ends this state. A running agent is
+       stopped by the core window_reset rule.
     d. A probe run that still has no fresh data after probe_minutes is stopped
-       (probe_timeout). A running non-probe agent whose stale window has reset
-       is stopped by the core window_reset rule.
+       (probe_timeout).
 """
 
 from __future__ import annotations
@@ -70,7 +72,6 @@ class RunInfo:
     running: bool = False
     started_at: float | None = None
     probe: bool = False
-    last_probe_at: float | None = None
     cap_until: float | None = None
 
 
@@ -146,6 +147,7 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
         "uw": round(uw, 1),
         "age": None if age is None else int(age),
         "fresh": fresh,
+        "src": reading.source,
     }
 
     reasons: list[str] = []
@@ -157,9 +159,9 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
         run_age = now - run.started_at
 
     # With stale data and a 5h window that has reset since the reading, the
-    # current 5h window is unknown. Skip the 5h rules when deciding whether to
-    # probe, and during a probe run (until probe_timeout).
-    window_unknown = not fresh and open5 <= 0 and (not run.running or run.probe)
+    # current 5h window is unknown. A stopped agent stays stopped; a running
+    # one is stopped by window_reset below.
+    window_unknown = not fresh and open5 <= 0 and not run.running
 
     stops: list[str] = []
     if reading.overage:
@@ -187,6 +189,8 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
         return Decision(STOP, stops + reasons, metrics)
 
     blocks: list[str] = []
+    if window_unknown:
+        blocks.append("window_unknown")
     if not window_unknown and u5 >= b.start_below_window_used:
         blocks.append("window_used_high")
     if not uw < weekly_pace_line(elw, b.weekly_pace_margin):
@@ -200,12 +204,7 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
 
     if fresh:
         return Decision(START, ["start_ok"], metrics)
-    if not window_unknown:
-        return Decision(START, ["stale_projected", *reasons], metrics, probe=True)
-    if run.running:
+    if run.running and run.probe:
         # A probe is already running and has not timed out: let it refresh.
         return Decision(KEEP, ["probe_running", *reasons], metrics, probe=True)
-    cooldown = reading.five_hour.window_seconds
-    if run.last_probe_at is not None and now is not None and now - run.last_probe_at < cooldown:
-        return Decision(KEEP, ["probe_cooldown", *reasons], metrics)
-    return Decision(START, ["stale_probe", *reasons], metrics, probe=True)
+    return Decision(START, ["stale_projected", *reasons], metrics, probe=True)

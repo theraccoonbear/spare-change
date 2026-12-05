@@ -4,23 +4,28 @@ SVC := spare-change
 DEV_IMAGE := localhost/spare-change-dev:latest
 DEV_RUN := $(CONTAINER) run --rm --network=none $(DEV_IMAGE)
 EXEC := $(COMPOSE) exec -T $(SVC)
-SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh
+SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh
+# Written by host/statusline-recorder.sh, mounted read-only into the container.
+HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
 
 .DEFAULT_GOAL := help
-.PHONY: help setup build up down restart logs status tick config shell \
+.PHONY: help setup host-dir build up down restart logs status tick config shell \
 	dev-image test lint fmt shellcheck agent seed attach triage-report
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
 
-setup: ## Create .env from .env.example if absent, then build the image
+setup: host-dir ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env
 	$(COMPOSE) build
+
+host-dir: ## Create the host usage dir that compose mounts read-only
+	@mkdir -p $(HOST_USAGE_DIR)
 
 build: ## Build the image
 	$(COMPOSE) build
 
-up: ## Start the dispatcher container in the background
+up: host-dir ## Start the dispatcher container in the background
 	$(COMPOSE) up -d
 
 down: ## Stop the container and take it down (the volume is kept)

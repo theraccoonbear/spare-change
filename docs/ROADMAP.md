@@ -1,6 +1,15 @@
 # Roadmap
 
-Notes only. Nothing here is implemented yet.
+Notes only. Nothing here is implemented yet, except the first host-side piece
+named below.
+
+## Host-side pieces
+
+`host/statusline-recorder.sh` (see README, "Host quota recorder") is the first
+piece that runs on the host rather than in the container. Toasts below need a
+host-side component too; keep the same pattern: a small script in `host/`,
+installed by the owner, that talks to the container only through files, with
+read-only mounts or volume reads in one direction.
 
 ## Host toasts
 
@@ -15,6 +24,8 @@ Notes only. Nothing here is implemented yet.
   `agent.started` and `agent.stopped` with their reasons, and `error`.
 - Respect the dedupe already in the log (decisions are written only on
   change, plus an hourly heartbeat); add a quiet-hours setting on the host.
+- Could live next to the status-line recorder in `host/`, with the same
+  install and uninstall notes.
 
 ## Local dashboard
 

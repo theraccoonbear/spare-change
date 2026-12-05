@@ -20,7 +20,7 @@ from spare_change import events, paths
 from spare_change.config import Config, ConfigError, load_config
 from spare_change.decide import START, STOP, Decision, RunInfo, decide
 from spare_change.mngr import Mngr, MngrError
-from spare_change.usage import UsageError, parse_usage
+from spare_change.usage import Reading, UsageError, merge, parse_usage, read_host
 
 RUNNING_STATES = ("RUNNING", "WAITING", "RUNNING_BACKGROUND")
 HEARTBEAT_SECONDS = 3600
@@ -65,7 +65,6 @@ class RunState:
             running=state in RUNNING_STATES,
             started_at=self.data.get("started_at"),
             probe=bool(self.data.get("probe")),
-            last_probe_at=self.data.get("last_probe_at"),
             cap_until=self.data.get("cap_until"),
         )
 
@@ -90,8 +89,7 @@ class RunState:
 
     def started(self, now: float, decision: Decision) -> None:
         self.data.update(started_at=now, probe=decision.probe, observed=False)
-        if "stale_probe" in decision.reasons:
-            self.data["last_probe_at"] = now
+        self.data.pop("last_probe_at", None)  # written by older versions
         self.save()
 
     def stopped(self, now: float, decision: Decision, reading) -> None:
@@ -115,6 +113,30 @@ class DecisionLog:
             return False
         paths.write_json(self.path, {"key": key, "ts": wall})
         return True
+
+
+def host_reading(cfg: Config) -> Reading | None:
+    """The host status-line reading, or None. An unreadable or malformed file
+    is ignored and reported once as an error event (again only after the file
+    changes, or after it was fine in between)."""
+    path = cfg.usage.host_usage_file
+    reading, err = read_host(path)
+    state_path = paths.state_dir() / "host-usage.json"
+    reported = paths.read_json(state_path, {}).get("bad")
+    if err is None:
+        if reported is not None:
+            paths.write_json(state_path, {})
+        return reading
+    try:
+        st = Path(path).stat()
+        sig = f"{st.st_mtime_ns}:{st.st_size}:{err}"
+    except OSError:
+        sig = err
+    if sig != reported:
+        paths.write_json(state_path, {"bad": sig})
+        msg = events.redact(err.replace("\n", " "))
+        events.emit("error", {"where": "host_usage", "message": msg}, source="dispatcher")
+    return None
 
 
 @dataclass
@@ -161,9 +183,10 @@ def tick(
             if usage_text is not None
             else mngr.usage(cfg.budget.max_data_age_minutes * 60)
         )
-        reading = parse_usage(text)
+        mngr_reading = parse_usage(text)
     except (MngrError, UsageError) as exc:
         return _error(str(exc), out)
+    reading = merge(mngr_reading, host_reading(cfg))
 
     if reading is None:
         line = (
@@ -221,6 +244,7 @@ def tick(
         f" dry_run={dry_s} reasons={','.join(decision.reasons)}"
         f" el5={_fmt(m.get('el5'))} u5={_fmt(m.get('u5'))} open={_fmt(m.get('open'))}"
         f" elw={_fmt(m.get('elw'))} uw={_fmt(m.get('uw'))} age={_fmt(m.get('age'))}"
+        f" src={_fmt(m.get('src'))}"
     )
     print(line, file=out, flush=True)
     _decision_event(decision, state, action, dry)

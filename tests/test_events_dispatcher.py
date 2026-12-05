@@ -194,15 +194,24 @@ def test_observed_stop_clears_run(events_lines):
     assert stopped[0]["data"]["reasons"] == ["observed_not_running"]
 
 
-def test_stale_probe_records_last_probe():
+def test_stale_projected_probe_records_probe():
+    m = RecordingMngr()
+    stale = usage(open5=600, age=3 * 3600)
+    res, out = run_tick({"dispatcher": {"dry_run": False}}, text=stale, mngr=m)
+    assert res.action == "start"
+    assert "stale_projected" in out
+    run = json.loads((paths.state_dir() / "run.json").read_text())
+    assert run["probe"] is True
+    assert "last_probe_at" not in run
+
+
+def test_stale_window_reset_does_not_start():
     m = RecordingMngr()
     stale = usage(open5=-600, age=3 * 3600)
     res, out = run_tick({"dispatcher": {"dry_run": False}}, text=stale, mngr=m)
-    assert res.action == "start"
-    assert "stale_probe" in out
-    run = json.loads((paths.state_dir() / "run.json").read_text())
-    assert run["probe"] is True
-    assert run["last_probe_at"] == NOW
+    assert res.decision == "KEEP"
+    assert res.action == "none"
+    assert "reasons=window_unknown,stale_data" in out
 
 
 def test_running_states_are_stopped():

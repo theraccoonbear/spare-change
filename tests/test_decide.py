@@ -67,6 +67,7 @@ def test_fresh_start():
     assert d.decision == START
     assert d.reasons == ["start_ok"]
     assert d.metrics["fresh"] is True
+    assert d.metrics["src"] == "mngr"
 
 
 def test_nodata():
@@ -203,32 +204,45 @@ def test_stale_not_near_reset_stops():
     assert d.reasons == ["window_not_near_reset", "stale_data"]
 
 
-def test_stale_window_reset_probe_when_stopped():
-    # The reading's 5h window reset since; its 90% used is from the old window.
+def test_stale_window_reset_keeps_stopped_agent_stopped():
+    # The reading's 5h window reset since; the current window is unknown and a
+    # start could open a new one at an arbitrary time.
     d = decide(reading(age=3 * H, open5=-600, u5=90), cfg(), NOW, RunInfo(running=False))
-    assert d.decision == START
-    assert d.probe is True
-    assert d.reasons == ["stale_probe", "stale_data"]
-
-
-def test_stale_window_reset_probe_cooldown():
-    run = RunInfo(running=False, last_probe_at=NOW - 2 * H)
-    d = decide(reading(age=3 * H, open5=-600), cfg(), NOW, run)
     assert d.decision == KEEP
-    assert d.reasons == ["probe_cooldown", "stale_data"]
-    run = RunInfo(running=False, last_probe_at=NOW - 5 * H)
-    assert decide(reading(age=3 * H, open5=-600), cfg(), NOW, run).decision == START
+    assert d.probe is False
+    assert d.reasons == ["window_unknown", "stale_data"]
+
+
+def test_stale_window_reset_never_starts_however_long_stopped():
+    for age in (3 * H, 30 * H, 200 * H):
+        d = decide(reading(age=age, open5=-600, u5=0), cfg(), NOW)
+        assert d.decision == KEEP
+        assert d.reasons[0] == "window_unknown"
+
+
+def test_stale_window_reset_still_applies_weekly_rules():
+    d = decide(reading(age=3 * H, open5=-600, uw=60, elw=50), cfg(), NOW)
+    assert d.decision == STOP
+    assert d.reasons == ["weekly_ahead_of_pace", "stale_data"]
 
 
 def test_probe_running_keeps_until_timeout():
+    # A projected probe (5h window still open) on data that is still stale.
     run = RunInfo(running=True, started_at=NOW - 5 * 60, probe=True)
-    d = decide(reading(age=3 * H, open5=-600), cfg(), NOW, run)
+    d = decide(reading(age=31 * 60, open5=600), cfg(), NOW, run)
     assert d.decision == KEEP
     assert d.reasons == ["probe_running", "stale_data"]
     run = RunInfo(running=True, started_at=NOW - 11 * 60, probe=True)
-    d = decide(reading(age=3 * H, open5=-600), cfg(), NOW, run)
+    d = decide(reading(age=31 * 60, open5=600), cfg(), NOW, run)
     assert d.decision == STOP
     assert d.reasons == ["probe_timeout", "stale_data"]
+
+
+def test_running_probe_with_reset_stale_window_stops():
+    run = RunInfo(running=True, started_at=NOW - 5 * 60, probe=True)
+    d = decide(reading(age=3 * H, open5=-600), cfg(), NOW, run)
+    assert d.decision == STOP
+    assert d.reasons == ["window_reset", "stale_data"]
 
 
 def test_running_non_probe_with_reset_stale_window_stops():
@@ -252,9 +266,9 @@ def test_stale_weekly_rollover_projects_new_week():
     assert "weekly_ceiling" not in d.reasons
 
 
-def test_stale_probe_respects_paused():
+def test_stale_projected_probe_respects_paused():
     c = cfg(schedule={"pause_until": "2099-01-01"})
-    d = decide(reading(age=3 * H, open5=-600), c, NOW)
+    d = decide(reading(age=3 * H, open5=600), c, NOW)
     assert d.decision == STOP
     assert "paused" in d.reasons
 
