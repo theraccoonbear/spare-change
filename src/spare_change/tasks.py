@@ -6,11 +6,14 @@ and prints it as JSON. `task done` records completion. State lives in
 
     {"current": {"repo", "number", "updated_at", "picked_at"} | null,
      "issues": {"owner/repo#N": {"status": "done", "updated_at", "report",
-                                 "done_at", "title"}}}
+                                 "done_at", "title", "commented",
+                                 "comment_url", "comment_action", "labels",
+                                 "closed_as", "updated_at_after"}}}
 
 An issue is skipped when it was triaged and its updatedAt is unchanged since
-it was picked. The agent makes no GitHub writes in triage mode, so its own
-work never changes updatedAt.
+it was picked. In comment mode the agent's own comment, labels or close change
+updatedAt, so `task done` reads it again afterwards (updated_at_after) and
+that value counts as unchanged too.
 
 All GitHub access here is read only and uses the real gh binary.
 """
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,8 +30,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from spare_change import events, paths
-from spare_change.config import Config, RepoConfig
-from spare_change.guard import REAL
+from spare_change.config import Config, RepoConfig, mode_at_least
+from spare_change.guard import REAL, TRIAGE_MARKER
 
 ISSUE_LIMIT = 1000
 
@@ -96,6 +100,28 @@ One concrete next action.
 """
 
 
+COMMENT_TEMPLATE = """\
+{marker}
+**Automated triage** by the repo owner's Spare Change agent. The owner reviews
+it; it may be wrong.
+
+- **Type:** bug, feature, chore or question
+- **Area:** files or features involved
+- **Reproducibility:** one line
+- **Size / risk:** S, M or L / low, medium or high
+- **Suggested labels:** labels from this repo's scheme
+
+**Summary:** one or two sentences in your own words.
+
+**Questions:** numbered, only if something is unclear. Omit this line otherwise.
+
+<sub>Triaged {date}. Re-triage updates this comment.</sub>
+"""
+
+CLOSED_AS = ("not-planned", "duplicate")
+COMMENT_ACTIONS = ("created", "updated")
+
+
 class TaskError(Exception):
     pass
 
@@ -116,6 +142,11 @@ def key(repo: str, number: int) -> str:
 def report_path(repo: RepoConfig | str, number: int) -> Path:
     slug = repo.slug if isinstance(repo, RepoConfig) else repo.replace("/", "__")
     return paths.triage_dir() / slug / f"{number}.md"
+
+
+def comment_path(repo: RepoConfig | str, number: int) -> Path:
+    """Draft of the GitHub triage comment, next to the report."""
+    return report_path(repo, number).with_suffix(".comment.md")
 
 
 @dataclass
@@ -156,11 +187,14 @@ def _payload(cfg: Config, repo: RepoConfig, issue: dict, resumed: bool) -> dict:
         "url": issue.get("url", ""),
         "updated_at": issue.get("updatedAt", ""),
         "mode": cfg.effective_mode(repo),
+        "may_comment": mode_at_least(cfg.effective_mode(repo), "comment"),
+        "comment_marker": TRIAGE_MARKER,
         "label": repo.label,
         "priority": repo.priority,
         "notes": repo.notes,
         "test_command": repo.test_command,
         "report_path": str(report_path(repo, int(issue["number"]))),
+        "comment_path": str(comment_path(repo, int(issue["number"]))),
         "clone_dir": str(paths.workspace_dir() / "repos" / repo.slug),
         "resumed": resumed,
     }
@@ -227,7 +261,7 @@ def next_task(cfg: Config, runner: Runner | None = None, warn=None) -> dict | No
             if (
                 rec
                 and rec.get("status") == "done"
-                and rec.get("updated_at") == issue.get("updatedAt")
+                and issue.get("updatedAt") in (rec.get("updated_at"), rec.get("updated_at_after"))
             ):
                 continue
             data["current"] = {
@@ -254,10 +288,66 @@ def missing_sections(text: str) -> list[str]:
     return [s for s in REPORT_SECTIONS if s.lower() not in headings]
 
 
-def mark_done(cfg: Config, repo_name: str, number: int, report: str) -> dict:
+def _issue_updated_at(repo: str, number: int, runner: Runner) -> str | None:
+    argv = [REAL["gh"], "issue", "view", str(number), "-R", repo, "--json", "updatedAt"]
+    proc = runner(argv)
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(proc.stdout or "{}").get("updatedAt")
+    except (ValueError, AttributeError):
+        return None
+
+
+def _check_github_writes(
+    cfg: Config,
+    repo: RepoConfig,
+    number: int,
+    comment_url: str | None,
+    comment_action: str | None,
+    labels: list[str],
+    closed_as: str | None,
+) -> None:
+    wrote = comment_url or labels or closed_as
+    mode = cfg.effective_mode(repo)
+    if wrote and not mode_at_least(mode, "comment"):
+        raise TaskError(
+            f"effective mode for {repo.name} is {mode}; nothing should have been posted"
+        )
+    if comment_url:
+        pattern = rf"^https://github\.com/{re.escape(repo.name)}/issues/{number}#issuecomment-\d+$"
+        if not re.match(pattern, comment_url, re.I):
+            raise TaskError(
+                f"comment URL must look like https://github.com/{repo.name}/issues/{number}"
+                "#issuecomment-ID"
+            )
+    if comment_action and not comment_url:
+        raise TaskError("--comment-action needs --comment-url")
+    if comment_action and comment_action not in COMMENT_ACTIONS:
+        raise TaskError(f"--comment-action must be one of {', '.join(COMMENT_ACTIONS)}")
+    if closed_as and closed_as not in CLOSED_AS:
+        raise TaskError(f"--closed-as must be one of {', '.join(CLOSED_AS)}")
+    if closed_as and not comment_url:
+        raise TaskError("an issue closed by the agent needs its triage comment (--comment-url)")
+
+
+def mark_done(
+    cfg: Config,
+    repo_name: str,
+    number: int,
+    report: str,
+    comment_url: str | None = None,
+    comment_action: str | None = None,
+    labels: list[str] | None = None,
+    closed_as: str | None = None,
+    runner: Runner | None = None,
+    warn=None,
+) -> dict:
     repo = cfg.repo(repo_name)
     if repo is None:
         raise TaskError(f"repo {repo_name} is not in the config")
+    labels = [lbl.strip() for lbl in labels or [] if lbl.strip()]
+    _check_github_writes(cfg, repo, number, comment_url, comment_action, labels, closed_as)
     path = Path(report).expanduser()
     if not path.is_file() or path.stat().st_size == 0:
         raise TaskError(f"report {path} does not exist or is empty")
@@ -280,13 +370,56 @@ def mark_done(cfg: Config, repo_name: str, number: int, report: str) -> dict:
         "title": current.get("title", ""),
         "report": str(path),
         "done_at": events.now_iso(),
+        "commented": bool(comment_url),
+        "comment_url": comment_url,
+        "comment_action": (comment_action or "created") if comment_url else None,
+        "labels": labels,
+        "closed_as": closed_as,
+        "updated_at_after": None,
     }
+    if comment_url or labels or closed_as:
+        # Our own writes changed updatedAt; remember the new value so the
+        # issue is not picked again for them.
+        after = _issue_updated_at(repo.name, number, runner or default_runner)
+        rec["updated_at_after"] = after
+        if after is None:
+            msg = f"could not re-read updatedAt for {repo.name}#{number}; it may be re-triaged"
+            if warn:
+                warn(msg)
+            events.emit("error", {"where": "task.done", "message": msg}, source="cli")
     data["issues"][key(repo.name, number)] = rec
     data["current"] = None
     store.save(data)
     events.emit(
-        "task.done", {"repo": repo.name, "number": number, "report": str(path)}, source="cli"
+        "task.done",
+        {
+            "repo": repo.name,
+            "number": number,
+            "report": str(path),
+            "commented": rec["commented"],
+            "comment_url": comment_url,
+        },
+        source="cli",
     )
+    if comment_url:
+        events.emit(
+            "issue.commented",
+            {
+                "repo": repo.name,
+                "number": number,
+                "url": comment_url,
+                "action": rec["comment_action"],
+            },
+            source="cli",
+        )
+    if labels:
+        events.emit(
+            "issue.labeled", {"repo": repo.name, "number": number, "labels": labels}, source="cli"
+        )
+    if closed_as:
+        events.emit(
+            "issue.closed", {"repo": repo.name, "number": number, "as": closed_as}, source="cli"
+        )
     return rec
 
 
@@ -298,12 +431,14 @@ def progress(cfg: Config) -> list[dict]:
         prefix = f"{repo.name}#"
         done = [v for k, v in data["issues"].items() if k.startswith(prefix)]
         last = max((v.get("done_at", "") for v in done), default="")
+        commented = sum(1 for v in done if v.get("commented"))
         out.append(
             {
                 "repo": repo.name,
                 "mode": cfg.effective_mode(repo),
                 "priority": repo.priority,
                 "triaged": len(done),
+                "commented": commented,
                 "last_done": last or None,
             }
         )
@@ -314,9 +449,8 @@ def list_reports() -> list[Path]:
     root = paths.triage_dir()
     if not root.is_dir():
         return []
-    return sorted(
-        root.glob("*/*.md"), key=lambda p: (p.parent.name, int(p.stem) if p.stem.isdigit() else 0)
-    )
+    reports = [p for p in root.glob("*/*.md") if not p.name.endswith(".comment.md")]
+    return sorted(reports, key=lambda p: (p.parent.name, int(p.stem) if p.stem.isdigit() else 0))
 
 
 def render_template(task: dict) -> str:
@@ -327,4 +461,10 @@ def render_template(task: dict) -> str:
         url=task.get("url", "URL"),
         updated_at=task.get("updated_at", ""),
         date=datetime.now(UTC).strftime("%Y-%m-%d"),
+    )
+
+
+def render_comment_template() -> str:
+    return COMMENT_TEMPLATE.format(
+        marker=TRIAGE_MARKER, date=datetime.now(UTC).strftime("%Y-%m-%d")
     )

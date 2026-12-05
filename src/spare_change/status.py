@@ -116,7 +116,8 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     for row in tasks.progress(cfg):
         w(
             f"{row['repo']}: priority={row['priority']} mode={row['mode']}"
-            f" triaged={row['triaged']} last_done={row['last_done'] or 'n/a'}\n"
+            f" triaged={row['triaged']} commented={row['commented']}"
+            f" last_done={row['last_done'] or 'n/a'}\n"
         )
 
     w("\n== recent events\n")

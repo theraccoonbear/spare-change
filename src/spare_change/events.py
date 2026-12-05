@@ -28,6 +28,9 @@ KNOWN_TYPES = (
     "agent.stopped",
     "task.picked",
     "task.done",
+    "issue.commented",
+    "issue.labeled",
+    "issue.closed",
     "guard.denied",
     "error",
 )

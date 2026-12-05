@@ -129,7 +129,14 @@ def test_done_records_and_emits(tmp_path, events_lines):
     rec = tasks.mark_done(CFG, "o/high", 3, str(report))
     assert rec["status"] == "done"
     done = [e for e in events_lines() if e["type"] == "task.done"]
-    assert done[0]["data"] == {"repo": "o/high", "number": 3, "report": str(report)}
+    assert done[0]["data"] == {
+        "repo": "o/high",
+        "number": 3,
+        "report": str(report),
+        "commented": False,
+        "comment_url": None,
+    }
+    assert rec["commented"] is False
     rows = {r["repo"]: r for r in tasks.progress(CFG)}
     assert rows["o/high"]["triaged"] == 1
     assert rows["o/low"]["triaged"] == 0
@@ -164,3 +171,174 @@ def test_cli_task_next_fails_clearly(make_config, run_cli, monkeypatch):
     assert rc == 2
     assert out == ""
     assert "gh issue list failed for o/high" in err
+
+
+# --- comment mode ----------------------------------------------------------------
+
+CCFG = parse_config(
+    {
+        "autonomy": {"mode": "comment"},
+        "repos": [
+            {"name": "o/c", "mode": "comment"},
+            {"name": "o/t", "mode": "triage", "max_mode": "triage", "priority": 2},
+        ],
+    }
+)
+
+
+class FakeGhView(FakeGh):
+    """Also answers `gh issue view N --json updatedAt` after our own writes."""
+
+    def __init__(self, issues, after="2026-12-06T00:00:00Z"):
+        super().__init__(issues)
+        self.after = after
+
+    def __call__(self, argv):
+        if argv[1:3] == ["issue", "view"]:
+            self.calls.append(argv)
+            rc = 0 if self.after else 1
+            return subprocess.CompletedProcess(argv, rc, json.dumps({"updatedAt": self.after}), "")
+        return super().__call__(argv)
+
+
+def test_payload_says_whether_to_comment():
+    gh = FakeGh({"o/c": [issue(1)], "o/t": [issue(2)]})
+    t = tasks.next_task(CCFG, gh)
+    assert (t["repo"], t["mode"], t["may_comment"]) == ("o/c", "comment", True)
+    assert t["comment_marker"] == "<!-- spare-change:triage v1 -->"
+    assert t["comment_path"].endswith("triage/o__c/1.comment.md")
+
+
+def test_done_with_comment_records_and_emits(tmp_path, events_lines):
+    gh = FakeGhView({"o/c": [issue(1)]})
+    tasks.next_task(CCFG, gh)
+    url = "https://github.com/o/c/issues/1#issuecomment-99"
+    rec = tasks.mark_done(
+        CCFG,
+        "o/c",
+        1,
+        str(write_report(tmp_path)),
+        comment_url=url,
+        labels=["bug", " docs "],
+        runner=gh,
+    )
+    assert rec["commented"] is True
+    assert rec["comment_url"] == url
+    assert rec["comment_action"] == "created"
+    assert rec["labels"] == ["bug", "docs"]
+    assert rec["updated_at_after"] == "2026-12-06T00:00:00Z"
+    by_type = {e["type"]: e["data"] for e in events_lines()}
+    assert by_type["issue.commented"] == {
+        "repo": "o/c",
+        "number": 1,
+        "url": url,
+        "action": "created",
+    }
+    assert by_type["issue.labeled"] == {"repo": "o/c", "number": 1, "labels": ["bug", "docs"]}
+    assert by_type["task.done"]["commented"] is True
+    assert "issue.closed" not in by_type
+    assert {r["repo"]: r["commented"] for r in tasks.progress(CCFG)} == {"o/c": 1, "o/t": 0}
+
+
+def test_own_comment_does_not_cause_retriage(tmp_path):
+    gh = FakeGhView({"o/c": [issue(1)]})
+    tasks.next_task(CCFG, gh)
+    url = "https://github.com/o/c/issues/1#issuecomment-99"
+    tasks.mark_done(CCFG, "o/c", 1, str(write_report(tmp_path)), comment_url=url, runner=gh)
+    gh.issues["o/c"] = [issue(1, updated="2026-12-06T00:00:00Z")]
+    assert tasks.next_task(CCFG, gh) is None
+    gh.issues["o/c"] = [issue(1, updated="2026-12-07T00:00:00Z")]
+    assert tasks.next_task(CCFG, gh)["number"] == 1
+
+
+def test_done_updated_comment_and_close(tmp_path, events_lines):
+    gh = FakeGhView({"o/c": [issue(1)]})
+    tasks.next_task(CCFG, gh)
+    url = "https://github.com/O/C/issues/1#issuecomment-5"
+    rec = tasks.mark_done(
+        CCFG,
+        "o/c",
+        1,
+        str(write_report(tmp_path)),
+        comment_url=url,
+        comment_action="updated",
+        closed_as="duplicate",
+        runner=gh,
+    )
+    assert rec["comment_action"] == "updated"
+    closed = [e["data"] for e in events_lines() if e["type"] == "issue.closed"]
+    assert closed == [{"repo": "o/c", "number": 1, "as": "duplicate"}]
+
+
+def test_done_warns_when_updated_at_unreadable(tmp_path):
+    gh = FakeGhView({"o/c": [issue(1)]}, after=None)
+    tasks.next_task(CCFG, gh)
+    warnings = []
+    rec = tasks.mark_done(
+        CCFG, "o/c", 1, str(write_report(tmp_path)), labels=["bug"], runner=gh, warn=warnings.append
+    )
+    assert rec["updated_at_after"] is None
+    assert "may be re-triaged" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "kwargs,fragment",
+    [
+        ({"comment_url": "https://github.com/o/c/issues/2#issuecomment-1"}, "must look like"),
+        ({"comment_url": "https://github.com/o/other/issues/1#issuecomment-1"}, "must look like"),
+        ({"comment_url": "https://github.com/o/c/pull/1#issuecomment-1"}, "must look like"),
+        ({"comment_action": "updated"}, "needs --comment-url"),
+        ({"closed_as": "not-planned"}, "needs its triage comment"),
+    ],
+)
+def test_done_rejects_bad_comment_args(tmp_path, kwargs, fragment):
+    tasks.next_task(CCFG, FakeGh({"o/c": [issue(1)]}))
+    with pytest.raises(tasks.TaskError, match=fragment):
+        tasks.mark_done(CCFG, "o/c", 1, str(write_report(tmp_path)), **kwargs)
+
+
+def test_done_rejects_writes_in_triage_mode(tmp_path):
+    tasks.next_task(CCFG, FakeGh({"o/t": [issue(2)]}))
+    url = "https://github.com/o/t/issues/2#issuecomment-1"
+    with pytest.raises(tasks.TaskError, match="effective mode for o/t is triage"):
+        tasks.mark_done(CCFG, "o/t", 2, str(write_report(tmp_path)), comment_url=url)
+
+
+def test_comment_template_has_marker():
+    text = tasks.render_comment_template()
+    assert text.startswith("<!-- spare-change:triage v1 -->\n")
+    assert "Automated triage" in text
+
+
+def test_reports_list_skips_comment_drafts(tmp_path):
+    d = tasks.paths.triage_dir() / "o__c"
+    d.mkdir(parents=True)
+    (d / "1.md").write_text("# r")
+    (d / "1.comment.md").write_text("c")
+    assert [p.name for p in tasks.list_reports()] == ["1.md"]
+
+
+def test_cli_done_with_comment(make_config, run_cli, monkeypatch, tmp_path):
+    make_config(autonomy={"mode": "comment"}, repos=[{"name": "o/c", "mode": "comment"}])
+    gh = FakeGhView({"o/c": [issue(7)]})
+    monkeypatch.setattr(tasks, "default_runner", gh)
+    run_cli("task", "next")
+    url = "https://github.com/o/c/issues/7#issuecomment-3"
+    rc, out, err = run_cli(
+        "task",
+        "done",
+        "--repo",
+        "o/c",
+        "--issue",
+        "7",
+        "--report",
+        str(write_report(tmp_path)),
+        "--comment-url",
+        url,
+        "--labels",
+        "bug,docs",
+    )
+    assert rc == 0, err
+    assert f"comment (created): {url}" in out
+    rc, out, _ = run_cli("task", "comment-template")
+    assert out.startswith("<!-- spare-change:triage v1 -->")

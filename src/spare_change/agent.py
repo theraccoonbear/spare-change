@@ -21,8 +21,9 @@ def initial_message(cfg: Config) -> str:
     return (
         "Follow the spare-change-triage skill. Run `spare-change task next`, triage that"
         " issue, write the report, run `spare-change task done`, and repeat until"
-        " `spare-change task next` prints nothing. Make no writes to GitHub:"
-        f" mode is {cfg.autonomy.mode}."
+        " `spare-change task next` prints nothing. Write to GitHub only what the skill"
+        " allows for the task's effective `mode`; in triage mode, nothing."
+        f" The global ceiling is {cfg.autonomy.mode}."
     )
 
 

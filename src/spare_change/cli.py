@@ -68,17 +68,33 @@ def cmd_task(args) -> int:
             print(json.dumps(task, indent=2))
         return 0
     if args.task_cmd == "done":
+        labels = [x for x in (args.labels or "").split(",") if x.strip()]
         try:
-            rec = tasks.mark_done(cfg, args.repo, args.issue, args.report)
+            rec = tasks.mark_done(
+                cfg,
+                args.repo,
+                args.issue,
+                args.report,
+                comment_url=args.comment_url,
+                comment_action=args.comment_action,
+                labels=labels,
+                closed_as=args.closed_as,
+                warn=lambda m: print(f"warning: {m}", file=sys.stderr),
+            )
         except tasks.TaskError as exc:
             print(f"spare-change task done: {exc}", file=sys.stderr)
             return 2
         print(f"recorded {args.repo}#{args.issue}: {rec['report']}")
+        if rec["comment_url"]:
+            print(f"comment ({rec['comment_action']}): {rec['comment_url']}")
         return 0
     if args.task_cmd == "template":
         _, data = tasks.Store.load()
         cur = data.get("current") or {}
         print(tasks.render_template({k: v for k, v in cur.items() if v}), end="")
+        return 0
+    if args.task_cmd == "comment-template":
+        print(tasks.render_comment_template(), end="")
         return 0
     if args.task_cmd == "reports":
         reports = tasks.list_reports()
@@ -153,7 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
     td.add_argument("--repo", required=True)
     td.add_argument("--issue", required=True, type=int)
     td.add_argument("--report", required=True)
+    td.add_argument("--comment-url", help="URL of the triage comment posted or updated")
+    td.add_argument("--comment-action", choices=tasks.COMMENT_ACTIONS, help="default: created")
+    td.add_argument("--labels", help="comma-separated labels the agent added")
+    td.add_argument("--closed-as", choices=tasks.CLOSED_AS, help="if the agent closed the issue")
     tsub.add_parser("template", help="print the report template for the current task")
+    tsub.add_parser("comment-template", help="print the GitHub triage comment template")
     tsub.add_parser("reports", help="list triage reports")
     tsub.add_parser("progress", help="per-repo triage progress as JSON lines")
     t.set_defaults(func=cmd_task)
