@@ -49,6 +49,9 @@ from spare_change.config import Config, ConfigError, load_config, mode_at_least
 
 REAL = {"gh": "/usr/bin/gh", "git": "/usr/bin/git"}
 DENIED_EXIT = 3
+# Denial events keep a git call's full argv up to this many characters (git
+# args carry no secrets, and the whole call is needed to diagnose a denial).
+GIT_ARGS_LOG_MAX = 4096
 
 # Env var that puts the agent in hold mode: GitHub writes are held for review.
 HOLD_ENV = "SPARE_CHANGE_HOLD_WRITES"
@@ -872,7 +875,7 @@ _HOOK_ENABLED = re.compile(r"^hook\.[a-z0-9-]+\.enabled$")
 GIT_C_SUBCOMMANDS = {
     "status", "log", "diff", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
     "for-each-ref", "cat-file", "branch", "symbolic-ref", "config", "merge-base",
-    "describe", "blame", "check-ignore",
+    "describe", "blame", "check-ignore", "remote",
 }  # fmt: skip
 _BRANCH_MUTATING = {
     "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-f", "--force",
@@ -899,7 +902,7 @@ def git_c_pair_allowed(pair: str) -> bool:
         return "!" not in value and "`" not in value and "$(" not in value
     if key == "color.ui" or (key.startswith("color.") and key.count(".") >= 1):
         return value.lower() in _COLOR
-    if key == "core.quotepath":
+    if key in ("core.quotepath", "core.ignorecase"):
         return value.lower() in _BOOL
     if _HOOK_ENABLED.match(key):
         return value.lower() == "false"
@@ -1001,7 +1004,23 @@ def _read_only_with_c(rest: list[str]) -> bool:
         return len([t for t in tail if not t.startswith("-")]) == 1
     if sub == "config":
         return _config_read_only(tail)
+    if sub == "remote":
+        return _remote_read_only(tail)
     return True
+
+
+def _remote_read_only(tail: list[str]) -> bool:
+    """`git remote` read forms only: no args, -v, get-url, show -n NAME."""
+    if all(t in ("-v", "--verbose") for t in tail):
+        return True
+    action, args = tail[0], tail[1:]
+    if action == "get-url":
+        names = [t for t in args if not t.startswith("-")]
+        flags = [t for t in args if t.startswith("-")]
+        return len(names) == 1 and all(f in ("--push", "--all") for f in flags)
+    if action == "show":
+        return len(args) == 2 and args[0] == "-n" and not args[1].startswith("-")
+    return False
 
 
 def _config_read_only(tail: list[str]) -> bool:
@@ -1089,7 +1108,7 @@ def _deny(tool: str, args: list[str], verdict: Verdict, mode: str) -> int:
         "guard.denied",
         {
             "tool": tool,
-            "args": events.redact(" ".join(args))[:300],
+            "args": events.redact(" ".join(args))[: GIT_ARGS_LOG_MAX if tool == "git" else 300],
             "mode": mode,
             "repo": verdict.repo,
             "reason": verdict.reason,

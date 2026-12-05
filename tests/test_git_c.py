@@ -27,6 +27,8 @@ ALLOWED_PAIRS = [
     "color.status=always",
     "core.quotePath=false",
     "core.quotepath=true",
+    "core.ignoreCase=true",
+    "core.ignorecase=false",
     ALT,
     "log.mailmap=false",
     "gc.auto=0",
@@ -58,6 +60,9 @@ DANGEROUS_PAIRS = [
     "format.pretty=$(evil)",
     "color.ui=red",
     "core.quotePath=maybe",
+    "core.ignoreCase=maybe",
+    "core.ignoreCase=",
+    "core.ignoreCase=1",
     "hook.pre-commit.enabled=true",
     "hook.pre-commit.command=evil",
     "gc.auto=1",
@@ -197,3 +202,63 @@ def test_gh_auth_token_still_denied():
 
     v = check_gh(["auth", "token"], ctx())
     assert not v.allowed and "printing tokens" in v.reason
+
+
+REMOTE_READ = [
+    ["remote"],
+    ["remote", "-v"],
+    ["remote", "--verbose"],
+    ["remote", "get-url", "origin"],
+    ["remote", "get-url", "--push", "origin"],
+    ["remote", "get-url", "--all", "origin"],
+    ["remote", "get-url", "--push", "--all", "origin"],
+    ["remote", "show", "-n", "origin"],
+]
+REMOTE_MUTATING = [
+    ["remote", "add", "x", "https://example.com/r"],
+    ["remote", "remove", "origin"],
+    ["remote", "rm", "origin"],
+    ["remote", "rename", "origin", "o"],
+    ["remote", "set-url", "origin", "https://example.com/r"],
+    ["remote", "set-url", "--add", "origin", "https://example.com/r"],
+    ["remote", "set-head", "origin", "main"],
+    ["remote", "set-branches", "origin", "main"],
+    ["remote", "prune", "origin"],
+    ["remote", "update"],
+    ["remote", "show", "origin"],
+    ["remote", "get-url"],
+    ["remote", "get-url", "--bogus", "origin"],
+    ["remote", "show", "-n"],
+    ["remote", "-v", "add", "x", "y"],
+]
+
+
+@pytest.mark.parametrize("sub", REMOTE_READ)
+def test_remote_read_forms_allowed_with_c(tmp_path, sub):
+    v = check_git(["-c", "core.askPass=", *sub], c(tmp_path))
+    assert v.allowed, v.reason
+
+
+@pytest.mark.parametrize("sub", REMOTE_MUTATING)
+def test_remote_mutating_forms_denied_with_c(tmp_path, sub):
+    v = check_git(["-c", "core.askPass=", *sub], c(tmp_path))
+    assert not v.allowed
+    assert v.reason.startswith("git -c core.askPass is not allowed")
+
+
+def test_git_denial_event_logs_full_argv(tmp_path, monkeypatch):
+    from spare_change import events, guard
+
+    seen = []
+    monkeypatch.setattr(events, "emit", lambda kind, data, source="": seen.append((kind, data)))
+    args = ["-c", "core.askPass=", "config", "--blob", "x" * 1000, "--flag-at-the-end"]
+    verdict = guard.Verdict(False, "nope")
+    assert guard._deny("git", args, verdict, "comment") == guard.DENIED_EXIT
+    kind, data = seen[-1]
+    assert kind == "guard.denied"
+    assert data["args"] == " ".join(args)
+    long_args = ["log", "y" * 5000]
+    guard._deny("git", long_args, verdict, "comment")
+    assert len(seen[-1][1]["args"]) == guard.GIT_ARGS_LOG_MAX
+    guard._deny("gh", long_args, verdict, "comment")
+    assert len(seen[-1][1]["args"]) == 300
