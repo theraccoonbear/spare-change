@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from spare_change import __version__, agent, dispatcher, events, guard, status, tasks
+from spare_change import __version__, agent, dispatcher, events, guard, post, status, tasks
 from spare_change.config import ConfigError, load_config
 
 
@@ -69,6 +69,7 @@ def cmd_task(args) -> int:
         return 0
     if args.task_cmd == "done":
         labels = [x for x in (args.labels or "").split(",") if x.strip()]
+        suggested = [x for x in (args.suggested_labels or "").split(",") if x.strip()]
         try:
             rec = tasks.mark_done(
                 cfg,
@@ -80,13 +81,34 @@ def cmd_task(args) -> int:
                 labels=labels,
                 closed_as=args.closed_as,
                 warn=lambda m: print(f"warning: {m}", file=sys.stderr),
+                suggested_labels=suggested,
             )
         except tasks.TaskError as exc:
             print(f"spare-change task done: {exc}", file=sys.stderr)
             return 2
-        print(f"recorded {args.repo}#{args.issue}: {rec['report']}")
+        print(f"recorded {args.repo}#{args.issue} ({rec['status']}): {rec['report']}")
         if rec["comment_url"]:
             print(f"comment ({rec['comment_action']}): {rec['comment_url']}")
+        if rec["status"] == "held":
+            print(f"held for owner review; comment draft: {rec['comment_path'] or 'none'}")
+            if tasks.one_issue() is not None:
+                print("one-issue run complete: reply that you are finished, then wait")
+        return 0
+    if args.task_cmd == "post":
+        try:
+            res = post.post(cfg, args.repo, args.issue)
+        except post.PostError as exc:
+            print(f"spare-change task post: {exc}", file=sys.stderr)
+            return 2
+        print(f"comment ({res['action']}): {res['url']}")
+        print(f"labels added: {', '.join(res['labels']) or 'none'}")
+        if res["labels_skipped"]:
+            print(f"labels skipped (not in the repo, or the opt-in label): "
+                  f"{', '.join(res['labels_skipped'])}")  # fmt: skip
+        if res["label_error"]:
+            print(f"spare-change task post: labels not applied: {res['label_error']}",
+                  file=sys.stderr)  # fmt: skip
+            return 1
         return 0
     if args.task_cmd == "template":
         _, data = tasks.Store.load()
@@ -137,7 +159,9 @@ def cmd_agent(args) -> int:
     if cfg is None:
         return 2
     if args.agent_cmd == "create":
-        return agent.create(cfg)
+        return agent.create(
+            cfg, name=args.name, one_issue=args.one_issue, hold=args.hold, model=args.model
+        )
     if args.agent_cmd == "seed":
         return agent.seed(cfg)
     if args.agent_cmd == "attach":
@@ -172,7 +196,15 @@ def build_parser() -> argparse.ArgumentParser:
     td.add_argument("--comment-url", help="URL of the triage comment posted or updated")
     td.add_argument("--comment-action", choices=tasks.COMMENT_ACTIONS, help="default: created")
     td.add_argument("--labels", help="comma-separated labels the agent added")
+    td.add_argument(
+        "--suggested-labels", help="comma-separated labels the report suggests (held runs)"
+    )
     td.add_argument("--closed-as", choices=tasks.CLOSED_AS, help="if the agent closed the issue")
+    tp = tsub.add_parser(
+        "post", help="owner: post a held comment draft and add its existing suggested labels"
+    )
+    tp.add_argument("--repo", required=True)
+    tp.add_argument("--issue", required=True, type=int)
     tsub.add_parser("template", help="print the report template for the current task")
     tsub.add_parser("comment-template", help="print the GitHub triage comment template")
     tsub.add_parser("reports", help="list triage reports")
@@ -189,7 +221,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser("agent", help="agent lifecycle")
     asub = a.add_subparsers(dest="agent_cmd", required=True)
-    asub.add_parser("create", help="create the mngr agent (does not attach)")
+    ac = asub.add_parser("create", help="create the mngr agent (does not attach)")
+    ac.add_argument("--name", help="agent name (default: dispatcher.agent_name)")
+    ac.add_argument("--one-issue", metavar="OWNER/REPO#N", help="triage only this issue, then stop")
+    ac.add_argument("--hold", action="store_true", help="hold every GitHub write for owner review")
+    ac.add_argument("--model", help="Claude Code model (default: method.model)")
     asub.add_parser("seed", help="send one short prompt so mngr usage has data")
     asub.add_parser("attach", help="attach to the agent's tmux session")
     a.set_defaults(func=cmd_agent)

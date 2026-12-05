@@ -432,3 +432,63 @@ def test_api_write_path_tricks_denied(path):
     v = check_gh(["api", path, "-f", "body=x"], c2())
     assert not v.allowed
     assert "path segments" in v.reason
+
+
+# --- hold mode: every GitHub write is denied ------------------------------------
+
+HOLD = {"SPARE_CHANGE_HOLD_WRITES": "1"}
+
+HELD_WRITES = [
+    ["issue", "comment", "6", "-R", EXPR, "--body-file", "/tmp/c.md"],
+    ["issue", "edit", "6", "-R", EXPR, "--add-label", "enhancement"],
+    ["issue", "close", "6", "-R", EXPR, "--reason", "not planned", "-c", "x"],
+    ["label", "create", "x", "-R", EXPR],
+    ["api", "-X", "POST", f"repos/{EXPR}/issues/6/comments", "-f", "body=hi"],
+    ["api", "-X", "PATCH", f"repos/{EXPR}/issues/comments/5", "-F", "body=@c.md"],
+    ["api", f"repos/{EXPR}/issues/6/comments", "-f", "body=hi"],
+]
+
+
+@pytest.mark.parametrize("args", HELD_WRITES)
+def test_hold_denies_every_write(args):
+    runner = FakeRunner(remote=None)
+    v = check_gh(args, real(runner=runner, env=HOLD))
+    assert not v.allowed
+    assert "held for owner review" in v.reason
+    assert v.mode == "held"
+    # Denied before any GitHub lookup.
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["issue", "view", "6", "-R", EXPR, "--comments"],
+        ["label", "list", "-R", EXPR, "--limit", "200"],
+        ["api", "user", "--jq", ".login"],
+        ["api", f"repos/{EXPR}/issues/6/comments", "--paginate"],
+        ["repo", "clone", EXPR, "/tmp/x"],
+    ],
+)
+def test_hold_allows_reads(args):
+    v = check_gh(args, real(env=HOLD))
+    assert v.allowed, v.reason
+
+
+def test_hold_off_values():
+    for value in ("", "0", "false", "no"):
+        env = {"SPARE_CHANGE_HOLD_WRITES": value}
+        assert check_gh(HELD_WRITES[0], real(env=env)).allowed
+
+
+def test_hold_denies_git_push(tmp_path):
+    repo = tmp_path / "workspace" / "repos" / "x"
+    repo.mkdir(parents=True)
+    cfg = parse_config(
+        {"autonomy": {"mode": "draft-pr"}, "repos": [{"name": "o/d", "mode": "draft-pr"}]}
+    )
+    runner = FakeRunner(remote="https://github.com/o/d.git")
+    args = ["push", "origin", "agent/x"]
+    assert check_git(args, ctx(cfg=cfg, tmp_path=tmp_path, cwd=repo, runner=runner)).allowed
+    v = check_git(args, ctx(cfg=cfg, tmp_path=tmp_path, cwd=repo, runner=runner, env=HOLD))
+    assert not v.allowed and "held for owner review" in v.reason

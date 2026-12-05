@@ -345,6 +345,46 @@ edits it in place. It applies suggested labels that already exist in the
 repo, and creates a label only when the report suggests one the repo lacks.
 The comment draft is kept next to the report as `<number>.comment.md`.
 
+### Held runs (one issue, writes held for review)
+
+For a supervised run, create a separate agent for one issue with every
+GitHub write held:
+
+```
+podman compose exec -T spare-change spare-change agent create \
+    --name sc-first --one-issue theraccoonbear/exprforge#6 --hold
+```
+
+- `--one-issue OWNER/REPO#N` sets `SPARE_CHANGE_ONE_ISSUE` in the agent:
+  `task next` returns only that issue (replacing any other current task),
+  and nothing once it is done or held. The agent is told to reply that it is
+  finished and wait after `task done`.
+- `--hold` sets `SPARE_CHANGE_HOLD_WRITES=1` in the agent. The guard denies
+  every GitHub write (gh write commands, non-GET `gh api`, `git push`) with
+  a message saying writes are held for owner review, before any other
+  check. `task next` prints `may_comment: false` and `draft_comment: true`
+  (for repos whose mode allows comments), so the agent still writes the
+  comment draft to `comment_path` but posts nothing. `task done` refuses
+  write flags, needs the draft, takes `--suggested-labels a,b` and records
+  the issue as `held`. Held issues are skipped by later runs like done ones.
+- `--name` picks the agent name (the dispatcher only manages
+  `dispatcher.agent_name`), and `--model` overrides `method.model`.
+
+After reviewing the report and the draft, the owner posts it:
+
+```
+podman compose exec -T spare-change spare-change task post \
+    --repo theraccoonbear/exprforge --issue 6
+```
+
+`task post` refuses to run with `SPARE_CHANGE_HOLD_WRITES` set, and sends
+every gh call through the guard, so the normal comment-mode rules apply. It
+updates the earlier marked triage comment by the token user, or posts a new
+one, from `comment_path`; adds the suggested labels that already exist in
+the repo (never the opt-in label, and it never creates labels); records the
+comment URL with status `done`; and emits `issue.commented`,
+`issue.labeled` and `task.posted` with source `owner`.
+
 ## Event log
 
 `~/.spare-change/events.jsonl` is an append-only log, one JSON object per line:
@@ -352,7 +392,8 @@ The comment draft is kept next to the report as `<number>.comment.md`.
 (written only when the decision, action or reasons change, plus an hourly
 heartbeat), `dispatcher.started`, `dispatcher.stopped`, `agent.created`,
 `agent.started`, `agent.stopped` (with reasons), `task.picked`, `task.done`
-(with the report path and whether a comment was posted), `issue.commented`
+(with the report path, status `done` or `held`, and whether a comment was
+posted), `task.posted` (the owner posted a held draft), `issue.commented`
 (comment URL, created or updated), `issue.labeled`, `issue.closed`,
 `guard.denied` and `error`. Anything that looks like
 a token is redacted before writing. The file rotates at 5 MB, keeping three
@@ -367,6 +408,8 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make tick` | `spare-change dispatch --once`, one tick now |
 | `make config` | `spare-change config`, validate and print the config |
 | `make agent`, `seed`, `attach` | `spare-change agent create`, `seed`, `attach` |
+| (none) | `spare-change agent create --name NAME --one-issue OWNER/REPO#N --hold [--model M]`: a held one-issue run (see "Held runs") |
+| (none) | `spare-change task post --repo R --issue N`: the owner posts a held draft and its existing suggested labels |
 | `make triage-report` | `spare-change task reports` |
 | `make shell` | a login shell in the container (guard wrappers on PATH) |
 | (none) | `spare-change guard --check [--offline] gh\|git ARGS`: print the guard's verdict for a call without running it; `--offline` skips the checks that call GitHub and lists them |
@@ -462,7 +505,7 @@ For readers who know pip but not uv:
 
 - `src/spare_change/`: the package. `cli.py` (entry point), `config.py`,
   `usage.py`, `decide.py`, `dispatcher.py`, `mngr.py`, `events.py`,
-  `guard.py`, `tasks.py`, `status.py`, `agent.py`, `paths.py`.
+  `guard.py`, `tasks.py`, `post.py`, `status.py`, `agent.py`, `paths.py`.
 - `tests/`: pytest suite and JSON fixtures.
 - `guard/`: the gh/git wrapper scripts and the PATH snippet for shells.
 - `host/`: scripts that run on the host, not in the container

@@ -19,6 +19,10 @@ the GitHub token, so every comment must say it is automated.
     pushes, PRs, reactions or edits.
   - `comment` or higher: only the writes in "Posting to GitHub" below, only
     on the current issue, only in the current repo.
+- Hold mode (`hold_writes: true` in the task JSON): write nothing to GitHub
+  at all, whatever `mode` says. Draft the comment locally instead (see "Hold
+  mode"). Never run `spare-change task post`; posting a held draft is the
+  owner's step.
 - Never, in any mode: comment on pull requests, create PRs, mark a PR ready,
   merge, enable auto-merge, push, create issues, delete anything, or add or
   remove the repo's opt-in label (`label` in the task JSON, usually
@@ -54,7 +58,9 @@ For each task from `spare-change task next`:
 
 1. Read the JSON fields: `repo`, `number`, `title`, `url`, `mode` (the
    effective mode for this repo), `may_comment` (true when `mode` is
-   `comment` or higher), `comment_marker`, `label` (the owner's opt-in
+   `comment` or higher and writes are not held), `draft_comment` (true when
+   a comment draft is wanted, held or not), `hold_writes`, `one_issue`,
+   `comment_marker`, `label` (the owner's opt-in
    label), `notes` (owner's notes for the repo), `test_command`,
    `report_path`, `comment_path` and `clone_dir`.
 2. Read the issue and all its comments:
@@ -72,8 +78,9 @@ For each task from `spare-change task next`:
 6. Write the report to `report_path` (create the directory if needed). Start
    from `spare-change task template`, which prints the template for the
    current issue, and fill in every section. Keep it factual and short.
-7. If `may_comment` is true, follow "Posting to GitHub". If it is false, skip
-   it: write nothing to GitHub.
+7. If `may_comment` is true, follow "Posting to GitHub". If it is false and
+   `draft_comment` is true, follow "Hold mode". If both are false, write
+   nothing to GitHub and no draft.
 8. Record completion:
    `spare-change task done --repo REPO --issue NUMBER --report REPORT_PATH`
    plus, only for writes you actually made:
@@ -82,8 +89,30 @@ For each task from `spare-change task next`:
      (the default is `created`);
    - `--labels a,b` (labels you added);
    - `--closed-as not-planned` or `--closed-as duplicate` (if you closed it).
+   In hold mode pass none of these; pass `--suggested-labels a,b` instead.
    It refuses a report with missing sections; fix the report and retry.
-9. Go back to step 1 of "Start and resume".
+9. If `one_issue` is true, the run is over: reply that you are finished and
+   wait. Do not run `task next` again or start other work. Otherwise go back
+   to step 1 of "Start and resume".
+
+## Hold mode (`hold_writes` true)
+
+The owner reviews everything before it reaches GitHub. The guard denies every
+GitHub write with a message saying writes are held; that is expected, so do
+not retry or look for another way.
+
+1. Write the comment draft to `comment_path` exactly as in step 1 of "Posting
+   to GitHub", starting with the `comment_marker` line.
+2. Do not look for, post or update a comment, add labels, create labels,
+   close or edit the issue. Reading (step 2 of "Posting to GitHub") is fine
+   but not needed.
+3. Put the labels you would add (existing ones from the repo's scheme only)
+   in the report's "Suggested labels" section and pass them to `task done
+   --suggested-labels a,b`. If closing seems right, say so under "Open
+   questions for the owner".
+4. `task done` records the issue as `held`. The owner later runs `spare-change
+   task post`, which posts or updates the comment from `comment_path` and adds
+   the suggested labels that exist in the repo.
 
 ## Posting to GitHub (only when `may_comment` is true)
 

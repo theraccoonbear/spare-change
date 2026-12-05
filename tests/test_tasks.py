@@ -133,6 +133,7 @@ def test_done_records_and_emits(tmp_path, events_lines):
         "repo": "o/high",
         "number": 3,
         "report": str(report),
+        "status": "done",
         "commented": False,
         "comment_url": None,
     }

@@ -1,0 +1,346 @@
+"""Hold mode and one-issue runs: task next/done in hold mode, agent create
+arguments, and `task post` (the owner's step) against a fake gh."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import pytest
+
+from spare_change import agent, guard, post, tasks
+from spare_change.config import parse_config
+from spare_change.guard import REAL, TRIAGE_MARKER
+from test_tasks import FakeGh, issue, write_report
+
+HOLD = {"SPARE_CHANGE_HOLD_WRITES": "1"}
+ONE = {"SPARE_CHANGE_ONE_ISSUE": "o/c#2"}
+
+CFG = parse_config(
+    {
+        "autonomy": {"mode": "comment"},
+        "repos": [
+            {"name": "o/c", "mode": "comment", "priority": 1},
+            {"name": "o/t", "mode": "triage", "max_mode": "triage", "priority": 2},
+        ],
+    }
+)
+
+
+def write_draft(repo="o/c", number=2, body=None):
+    path = tasks.comment_path(repo, number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body if body is not None else f"{TRIAGE_MARKER}\n**Automated triage**\n")
+    return path
+
+
+# --- task next / done -------------------------------------------------------------
+
+
+def test_one_issue_returns_only_that_issue(events_lines):
+    gh = FakeGh({"o/c": [issue(1), issue(2), issue(3)], "o/t": [issue(1)]})
+    t = tasks.next_task(CFG, gh, env=ONE)
+    assert (t["repo"], t["number"], t["one_issue"]) == ("o/c", 2, True)
+    assert t["resumed"] is False
+    # Only the named repo is listed.
+    assert {c[c.index("-R") + 1] for c in gh.calls} == {"o/c"}
+    again = tasks.next_task(CFG, gh, env=ONE)
+    assert (again["number"], again["resumed"]) == (2, True)
+    picked = [e for e in events_lines() if e["type"] == "task.picked"]
+    assert picked[0]["data"]["one_issue"] is True
+
+
+def test_one_issue_replaces_other_current_with_warning():
+    gh = FakeGh({"o/c": [issue(1), issue(2)]})
+    assert tasks.next_task(CFG, gh)["number"] == 1
+    warnings = []
+    t = tasks.next_task(CFG, gh, warn=warnings.append, env=ONE)
+    assert t["number"] == 2
+    assert "replacing the current task o/c#1" in warnings[0]
+
+
+def test_one_issue_closed_or_unknown():
+    gh = FakeGh({"o/c": [issue(1)]})
+    warnings = []
+    assert tasks.next_task(CFG, gh, warn=warnings.append, env=ONE) is None
+    assert "not an open issue" in warnings[0]
+    with pytest.raises(tasks.TaskError, match="not in the config"):
+        tasks.next_task(CFG, gh, env={"SPARE_CHANGE_ONE_ISSUE": "o/nope#1"})
+    with pytest.raises(tasks.TaskError, match="OWNER/REPO#N"):
+        tasks.next_task(CFG, gh, env={"SPARE_CHANGE_ONE_ISSUE": "o/c 2"})
+
+
+def test_hold_payload_drafts_but_does_not_comment():
+    gh = FakeGh({"o/c": [issue(2)]})
+    t = tasks.next_task(CFG, gh, env={**HOLD, **ONE})
+    assert t["may_comment"] is False
+    assert t["draft_comment"] is True
+    assert t["hold_writes"] is True
+    tasks.Store.load()[0].save({"current": None, "issues": {}})
+    normal = tasks.next_task(CFG, gh)
+    assert (normal["may_comment"], normal["draft_comment"], normal["hold_writes"]) == (
+        True,
+        True,
+        False,
+    )
+
+
+def test_hold_triage_repo_has_no_draft():
+    gh = FakeGh({"o/t": [issue(5)]})
+    t = tasks.next_task(CFG, gh, env={**HOLD, "SPARE_CHANGE_ONE_ISSUE": "o/t#5"})
+    assert (t["may_comment"], t["draft_comment"]) == (False, False)
+
+
+def test_hold_done_records_held_then_one_issue_is_finished(tmp_path, events_lines):
+    gh = FakeGh({"o/c": [issue(2)]})
+    env = {**HOLD, **ONE}
+    tasks.next_task(CFG, gh, env=env)
+    draft = write_draft()
+    rec = tasks.mark_done(
+        CFG, "o/c", 2, str(write_report(tmp_path)), suggested_labels=["bug", " docs "], env=env
+    )
+    assert rec["status"] == "held"
+    assert rec["suggested_labels"] == ["bug", "docs"]
+    assert rec["comment_path"] == str(draft)
+    assert rec["commented"] is False
+    done = [e for e in events_lines() if e["type"] == "task.done"]
+    assert done[0]["data"]["status"] == "held"
+    assert not [e for e in events_lines() if e["type"].startswith("issue.")]
+    # One-issue run is over; a regular run skips the held issue too.
+    assert tasks.next_task(CFG, gh, env=env) is None
+    assert tasks.next_task(CFG, gh) is None
+    assert {r["repo"]: r["held"] for r in tasks.progress(CFG)} == {"o/c": 1, "o/t": 0}
+
+
+def test_hold_done_needs_draft(tmp_path):
+    gh = FakeGh({"o/c": [issue(2)]})
+    tasks.next_task(CFG, gh, env={**HOLD, **ONE})
+    with pytest.raises(tasks.TaskError, match="needs its comment draft"):
+        tasks.mark_done(CFG, "o/c", 2, str(write_report(tmp_path)), env=HOLD)
+    write_draft(body="no marker")
+    with pytest.raises(tasks.TaskError, match="needs its comment draft"):
+        tasks.mark_done(CFG, "o/c", 2, str(write_report(tmp_path)), env=HOLD)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"comment_url": "https://github.com/o/c/issues/2#issuecomment-1"},
+        {"labels": ["bug"]},
+        {"closed_as": "not-planned"},
+    ],
+)
+def test_hold_done_rejects_write_flags(tmp_path, kwargs):
+    gh = FakeGh({"o/c": [issue(2)]})
+    tasks.next_task(CFG, gh, env={**HOLD, **ONE})
+    write_draft()
+    with pytest.raises(tasks.TaskError, match="held for owner review"):
+        tasks.mark_done(CFG, "o/c", 2, str(write_report(tmp_path)), env=HOLD, **kwargs)
+
+
+def test_cli_done_in_hold_mode(make_config, run_cli, monkeypatch, tmp_path):
+    make_config(autonomy={"mode": "comment"}, repos=[{"name": "o/c", "mode": "comment"}])
+    monkeypatch.setenv("SPARE_CHANGE_HOLD_WRITES", "1")
+    monkeypatch.setenv("SPARE_CHANGE_ONE_ISSUE", "o/c#2")
+    monkeypatch.setattr(tasks, "default_runner", FakeGh({"o/c": [issue(2)]}))
+    rc, out, _ = run_cli("task", "next")
+    assert rc == 0 and json.loads(out)["draft_comment"] is True
+    write_draft()
+    report = str(write_report(tmp_path))
+    rc, out, err = run_cli(
+        "task", "done", "--repo", "o/c", "--issue", "2", "--report", report,
+        "--suggested-labels", "bug,docs",
+    )  # fmt: skip
+    assert rc == 0, err
+    assert "(held)" in out
+    assert "one-issue run complete" in out
+    rc, out, _ = run_cli("task", "next")
+    assert (rc, out) == (0, "")
+
+
+# --- agent create -------------------------------------------------------------------
+
+
+def test_create_args_one_issue_hold_model():
+    env = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x", "GH_TOKEN": "github_pat_y"}
+    args = agent.create_args(CFG, env, "sc-first", "o/c#2", True, "opus")
+    joined = " ".join(args)
+    assert args[0] == "sc-first"
+    assert "sk-ant" not in joined and "github_pat_" not in joined
+    assert "--env SPARE_CHANGE_HOLD_WRITES=1" in joined
+    assert "--env SPARE_CHANGE_ONE_ISSUE=o/c#2" in joined
+    message = args[args.index("--message") + 1]
+    assert "o/c#2" in message
+    assert "held" in message and "Never run `spare-change task post`" in message
+    assert "reply that you are finished and wait" in message
+    assert args[-3:] == ["--", "--model", "opus"]
+
+
+def test_create_args_default_has_no_hold():
+    args = agent.create_args(CFG, {})
+    joined = " ".join(args)
+    assert "SPARE_CHANGE_HOLD_WRITES" not in joined
+    assert "SPARE_CHANGE_ONE_ISSUE" not in joined
+    assert args[-3:] == ["--", "--model", CFG.method.model]
+
+
+def test_create_validates_one_issue(make_config, run_cli, monkeypatch, mngr_record):
+    make_config(repos=[{"name": "o/c"}])
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "x")
+    rc, _, err = run_cli("agent", "create", "--name", "a", "--one-issue", "o/nope#1", "--hold")
+    assert rc == 2 and "not in the config" in err
+    rc, _, err = run_cli("agent", "create", "--one-issue", "o/c")
+    assert rc == 2 and "OWNER/REPO#N" in err
+    assert not mngr_record.exists()
+
+
+# --- task post ------------------------------------------------------------------------
+
+
+class FakePostGh:
+    """Answers every gh call that `task post` and the guard make."""
+
+    def __init__(self, earlier=None, labels=("bug", "Docs", "agent-ok"), login="me", url=True):
+        self.earlier = earlier
+        self.labels = list(labels)
+        self.login = login
+        self.url = url
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv):
+        assert argv[0] == REAL["gh"]
+        a = argv[1:]
+        self.calls.append(a)
+        out = ""
+        if a[:2] == ["api", "user"]:
+            out = self.login + "\n"
+        elif a[0] == "api" and a[1].endswith("/comments") and "--paginate" in a:
+            items = [self.earlier] if self.earlier else []
+            out = "".join(json.dumps(i) + "\n" for i in items)
+        elif a[0] == "api" and "/issues/comments/" in a[-1]:
+            # guard's own_triage_comment lookup
+            out = json.dumps(
+                {
+                    "user": {"login": self.login},
+                    "body": TRIAGE_MARKER,
+                    "html_url": "https://github.com/o/c/issues/2#issuecomment-7",
+                }
+            )
+        elif a[0] == "api" and a[1] == "-X" and a[2] == "PATCH":
+            out = "https://github.com/o/c/issues/2#issuecomment-7\n"
+        elif a[0] == "api" and a[1].startswith("repos/o/c/issues/"):
+            out = json.dumps({"number": 2})
+        elif a[:2] == ["issue", "comment"]:
+            out = "https://github.com/o/c/issues/2#issuecomment-99\n" if self.url else ""
+        elif a[:2] == ["label", "list"]:
+            out = json.dumps([{"name": n} for n in self.labels])
+        elif a[:2] == ["issue", "edit"]:
+            out = "https://github.com/o/c/issues/2\n"
+        elif a[:2] == ["issue", "view"]:
+            out = json.dumps({"updatedAt": "2026-12-06T00:00:00Z"})
+        else:
+            raise AssertionError(f"unexpected gh call {a}")
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    def writes(self):
+        return [
+            c
+            for c in self.calls
+            if c[:2] in (["issue", "comment"], ["issue", "edit"]) or "PATCH" in c
+        ]
+
+
+def held(tmp_path, suggested=("bug", "docs", "missing", "agent-ok")):
+    gh = FakeGh({"o/c": [issue(2)]})
+    tasks.next_task(CFG, gh, env={**HOLD, **ONE})
+    write_draft()
+    tasks.mark_done(
+        CFG, "o/c", 2, str(write_report(tmp_path)), suggested_labels=list(suggested), env=HOLD
+    )
+
+
+def test_post_creates_comment_and_adds_existing_labels(tmp_path, events_lines):
+    held(tmp_path)
+    gh = FakePostGh()
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["action"] == "created"
+    assert res["url"] == "https://github.com/o/c/issues/2#issuecomment-99"
+    assert res["labels"] == ["bug", "Docs"]
+    assert res["labels_skipped"] == ["missing", "agent-ok"]
+    draft = str(tasks.comment_path("o/c", 2))
+    assert gh.writes() == [
+        ["issue", "comment", "2", "-R", "o/c", "--body-file", draft],
+        ["issue", "edit", "2", "-R", "o/c", "--add-label", "bug,Docs"],
+    ]
+    assert not [c for c in gh.calls if c[:2] == ["label", "create"]]
+    rec = tasks.Store.load()[1]["issues"]["o/c#2"]
+    assert rec["status"] == "done"
+    assert rec["comment_url"] == res["url"]
+    assert rec["labels"] == ["bug", "Docs"]
+    assert rec["posted_by"] == "owner"
+    assert rec["updated_at_after"] == "2026-12-06T00:00:00Z"
+    types = [(e["type"], e["source"]) for e in events_lines()]
+    assert ("issue.commented", "owner") in types
+    assert ("issue.labeled", "owner") in types
+    assert ("task.posted", "owner") in types
+    with pytest.raises(post.PostError, match="no held draft"):
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+
+
+def test_post_updates_earlier_marked_comment(tmp_path):
+    held(tmp_path, suggested=())
+    earlier = {"id": 7, "html_url": "https://github.com/o/c/issues/2#issuecomment-7", "login": "me"}
+    gh = FakePostGh(earlier=earlier)
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["action"] == "updated"
+    assert res["url"].endswith("#issuecomment-7")
+    patch = gh.writes()
+    assert len(patch) == 1 and patch[0][:4] == ["api", "-X", "PATCH", "repos/o/c/issues/comments/7"]
+    assert not [c for c in gh.calls if c[:2] == ["issue", "comment"]]
+
+
+def test_post_ignores_marked_comment_by_someone_else(tmp_path):
+    held(tmp_path, suggested=())
+    earlier = {"id": 7, "html_url": "x", "login": "someone"}
+    gh = FakePostGh(earlier=earlier)
+    assert post.post(CFG, "o/c", 2, runner=gh, env={})["action"] == "created"
+
+
+def test_post_refuses_in_hold_mode(tmp_path):
+    held(tmp_path)
+    gh = FakePostGh()
+    with pytest.raises(post.PostError, match="owner's action"):
+        post.post(CFG, "o/c", 2, runner=gh, env=HOLD)
+    assert gh.calls == []
+
+
+def test_post_goes_through_guard(tmp_path, monkeypatch, events_lines):
+    held(tmp_path)
+    gh = FakePostGh()
+    real_eval = guard.evaluate
+
+    def deny_comment(tool, args, ctx):
+        if args[:2] == ["issue", "comment"]:
+            return guard.Verdict(False, "test denial", "comment", "o/c")
+        return real_eval(tool, args, ctx)
+
+    monkeypatch.setattr(guard, "evaluate", deny_comment)
+    with pytest.raises(post.PostError, match="guard denied gh issue comment: test denial"):
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert gh.writes() == []
+    assert any(e["type"] == "guard.denied" for e in events_lines())
+    assert tasks.Store.load()[1]["issues"]["o/c#2"]["status"] == "held"
+
+
+def test_post_without_url_records_comment(tmp_path):
+    held(tmp_path, suggested=())
+    gh = FakePostGh(url=False)
+    with pytest.raises(post.PostError, match="no comment URL"):
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    rec = tasks.Store.load()[1]["issues"]["o/c#2"]
+    assert rec["commented"] is True and rec["status"] == "held"
+
+
+def test_post_triage_repo_refused(tmp_path):
+    with pytest.raises(post.PostError, match="posting needs comment"):
+        post.post(CFG, "o/t", 5, runner=FakePostGh(), env={})

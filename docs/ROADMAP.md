@@ -51,6 +51,11 @@ read-only mounts or volume reads in one direction.
   labels the agent did not.
 - Any write to GitHub from the inbox is done by the owner's action, not the
   agent's.
+- First piece done: held runs (`agent create --hold`, see README "Held
+  runs"). The agent's drafts and suggested labels wait as status `held`;
+  `spare-change task post` is the owner's approve action. Still to come: a
+  list of held items, edit and discard, and creating missing labels on
+  approval.
 
 ## Comment mode, first live run
 

@@ -13,6 +13,10 @@ The rules are data: GH_READ, GH_WRITES, GH_NEVER, API_WRITES, API_NEVER and
 the git tables below. Write commands also have a flag allow list, so an
 unknown flag is denied rather than passed through.
 
+Hold mode: when env SPARE_CHANGE_HOLD_WRITES=1, every GitHub write (gh write
+commands, non-GET gh api calls and git push) is denied before any other check,
+so the agent's drafts wait for the owner (`spare-change task post`).
+
 This is a convenience layer, not a sandbox: the agent can call /usr/bin/gh or
 /usr/bin/git directly. The token's own permissions are the hard limit.
 """
@@ -34,6 +38,15 @@ from spare_change.config import Config, ConfigError, load_config, mode_at_least
 
 REAL = {"gh": "/usr/bin/gh", "git": "/usr/bin/git"}
 DENIED_EXIT = 3
+
+# Env var that puts the agent in hold mode: GitHub writes are held for review.
+HOLD_ENV = "SPARE_CHANGE_HOLD_WRITES"
+
+
+def hold_writes(env: dict[str, str] | None = None) -> bool:
+    value = (os.environ if env is None else env).get(HOLD_ENV, "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
 
 # Hidden marker at the top of the agent's triage comment on an issue. The
 # agent finds an earlier triage by it and edits that comment in place.
@@ -568,6 +581,18 @@ def _run_checks(checks: tuple[str, ...], call: Call, ctx: Context, mode: str) ->
     return Verdict(True, "allowed", mode, call.repo, skipped)
 
 
+def _hold_denial(label: str, ctx: Context) -> Verdict | None:
+    if not hold_writes(ctx.env):
+        return None
+    return Verdict(
+        False,
+        f"{label}: GitHub writes are held for owner review ({HOLD_ENV}=1). Write the"
+        " draft to comment_path and record it with `spare-change task done`; the owner"
+        " posts it later",
+        "held",
+    )
+
+
 def _mode_denial(label: str, need: str, repo: str, ctx: Context) -> Verdict | None:
     cfg = ctx.cfg
     listed = cfg.repo(repo)
@@ -633,6 +658,9 @@ def _resolve_targets(
 
 def _check_gh_write(cmd: str, sub: str, spec: WriteSpec, args: list[str], ctx: Context) -> Verdict:
     label = f"gh {cmd} {sub}"
+    held = _hold_denial(label, ctx)
+    if held:
+        return held
     cfg = ctx.cfg
     if not mode_at_least(cfg.autonomy.mode, spec.min_mode):
         return Verdict(
@@ -681,6 +709,9 @@ def _check_api(args: list[str], ctx: Context) -> Verdict:
     method = (_last(flags, "method") or ("POST" if body else "GET")).upper()
     if method == "GET":
         return Verdict(True, "read")
+    held = _hold_denial(f"gh api {method}", ctx)
+    if held:
+        return held
     host = _last(flags, "hostname")
     if path is None or (host and host.lower() != "github.com"):
         return Verdict(False, f"gh api {method}: only api.github.com is allowed for writes")
@@ -861,6 +892,9 @@ def _default_branch(ctx: Context, cwd: Path, remote: str) -> set[str]:
 
 
 def _check_push(rest: list[str], cwd: Path, ctx: Context) -> Verdict:
+    held = _hold_denial("git push", ctx)
+    if held:
+        return held
     if not mode_at_least(ctx.cfg.autonomy.mode, "draft-pr"):
         return Verdict(
             False, f"git push needs mode draft-pr; autonomy.mode is {ctx.cfg.autonomy.mode}"
@@ -941,10 +975,15 @@ def check_git(args: list[str], ctx: Context) -> Verdict:
 def _deny(tool: str, args: list[str], verdict: Verdict, mode: str) -> int:
     shown = " ".join([tool, *args])
     shown = events.redact(shown if len(shown) <= 200 else shown[:200] + "...")
+    hint = (
+        "writes are held; nothing was sent to GitHub."
+        if mode == "held"
+        else "this agent runs with limited GitHub permissions; record the intended action"
+        " in your notes instead."
+    )
     print(
         f"spare-change guard: denied `{shown}` (mode {mode}): {verdict.reason}.\n"
-        "spare-change guard: this agent runs with limited GitHub permissions; record the"
-        " intended action in your notes instead.",
+        f"spare-change guard: {hint}",
         file=sys.stderr,
     )
     events.emit(
@@ -955,6 +994,7 @@ def _deny(tool: str, args: list[str], verdict: Verdict, mode: str) -> int:
             "mode": mode,
             "repo": verdict.repo,
             "reason": verdict.reason,
+            "held": mode == "held",
             "cwd": str(Path.cwd()),
         },
         source="guard",
@@ -1009,7 +1049,8 @@ def run_guard(tool: str, args: list[str]) -> int:
     except Exception as exc:  # fail closed on any parsing surprise
         verdict = Verdict(False, f"guard error, failing closed: {type(exc).__name__}: {exc}")
     if not verdict.allowed:
-        return _deny(tool, args, verdict, verdict.mode if verdict.repo else cfg.autonomy.mode)
+        shown_mode = verdict.mode if verdict.repo or verdict.mode == "held" else cfg.autonomy.mode
+        return _deny(tool, args, verdict, shown_mode)
     real = REAL[tool]
     try:
         os.execv(real, [tool, *args])

@@ -54,7 +54,13 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("SPARE_CHANGE_HOME", str(tmp_path / "state"))
     monkeypatch.delenv("DRY_RUN", raising=False)
-    for var in ("CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "ANTHROPIC_API_KEY"):
+    for var in (
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "SPARE_CHANGE_HOLD_WRITES",
+        "SPARE_CHANGE_ONE_ISSUE",
+    ):
         monkeypatch.delenv(var, raising=False)
     bindir = tmp_path / "bin"
     bindir.mkdir()
