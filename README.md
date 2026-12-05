@@ -3,9 +3,11 @@
 Uses otherwise-unused Claude Max quota for background work. A dispatcher runs
 in a container and starts or stops a Claude Code agent, managed by
 [mngr](https://github.com/imbue-ai/mngr), based on how much of the 5-hour and
-weekly limits is left. In this first stage the agent only triages open issues
-in the configured repos and writes local reports: it makes no writes to
-GitHub (see `skills/spare-change-triage/SKILL.md`).
+weekly limits is left. The agent triages open issues in the configured repos
+and writes a local report for each. In repos set to `comment` mode it also
+posts one short, clearly automated triage comment per issue and applies
+existing labels; in `triage` mode it writes nothing to GitHub (see "Modes"
+below and `skills/spare-change-triage/SKILL.md`).
 
 ## Prerequisites
 
@@ -20,10 +22,10 @@ GitHub (see `skills/spare-change-triage/SKILL.md`).
 2. On any machine with a browser, run `claude setup-token` and put the token in
    `.env` as `CLAUDE_CODE_OAUTH_TOKEN`. It must be a Max login token, never an
    API key.
-3. Create a GitHub fine-grained token and put it in `.env` as `GH_TOKEN`. For
-   triage mode, limit it to the repos listed in `config.toml` with these
-   repository permissions, all read-only: Issues, Contents, Metadata, Pull
-   requests. No write permission is needed or wanted.
+3. Create a GitHub fine-grained token and put it in `.env` as `GH_TOKEN`.
+   Limit it to the repos listed in `config.toml` and give it the permissions
+   of the highest mode any of them uses (table in "Modes"). The agent posts
+   as the owner of this token; there is no separate bot account.
 4. Review `config.toml` (walkthrough below). `make config` validates it inside
    the container.
 5. `make up` starts the dispatcher, in dry run by default.
@@ -63,19 +65,82 @@ technical stops it). Unknown keys are errors, so typos do not pass silently.
   `max_data_age_minutes` and `probe_minutes` for stale data.
 - `[usage]`: `host_usage_file`, the host recorder's file inside the container
   (default `/var/lib/spare-change/host-usage/latest.json`); `""` disables it.
-- `[autonomy]`: `mode` is `triage` < `comment` < `draft-pr`;
-  `max_open_draft_prs` and `max_new_prs_per_day` apply in draft-pr mode.
+- `[autonomy]`: `mode` is the global ceiling, `triage` < `comment` <
+  `draft-pr`; `max_open_draft_prs` and `max_new_prs_per_day` apply in
+  draft-pr mode.
 - `[method]`: `model` is passed to Claude Code as `-- --model MODEL` when the
   agent is created; `require_repro` and `one_issue_at_a_time`.
 - `[[repos]]`: `name`, `label` (the opt-in label for later draft-PR work),
   `mode`, `max_mode`, `priority` (lower first), `test_command`, `notes`. The
-  effective mode for a repo is min(`autonomy.mode`, repo `mode`). Loading
-  fails with a clear message if a repo's `mode` exceeds its `max_mode`, or if
-  `autonomy.mode` exceeds any repo's `max_mode`.
+  effective mode for a repo is min(`autonomy.mode`, repo `mode`); repos not
+  listed are read-only. Loading fails with a clear message if a repo's `mode`
+  exceeds its `max_mode`. `autonomy.mode` may exceed a repo's `max_mode`:
+  the effective mode is capped by the repo's `mode`, which is capped by its
+  `max_mode`.
+
+Current setting: `autonomy.mode = "comment"`; exprforge, FunBunRun and
+Simcockify are `comment`; Super-Spaceguy-Shooter is `triage` with
+`max_mode = "triage"`. No repo is in draft-pr mode. `spare-change status`
+shows each repo's effective mode.
 
 After editing, run `make restart`. The dispatcher re-reads the file every
 tick, but a single-file bind mount can keep showing the old file when an
 editor replaces it instead of writing in place.
+
+## Modes
+
+What the agent may do on GitHub, per repo, by effective mode. Each mode
+includes everything in the modes above it. Enforced by the guard (see
+"Safety model"); the token permissions are what a fine-grained token needs
+for that mode.
+
+| Mode | Allows | Fine-grained token permissions |
+| --- | --- | --- |
+| `triage` | Reads only: `gh issue list/view`, `pr list/view`, `repo view/clone`, `label list`, `auth status`, `gh api` GET; git reads, plus clone, fetch, pull, checkout and branch inside `~/workspace`. Reports stay local. | Contents: read, Issues: read, Metadata: read, Pull requests: read |
+| `comment` | On that repo's issues only: `gh issue comment` (no `--edit-last`); editing the agent's own marked triage comment through `gh api -X PATCH .../issues/comments/ID`; `gh issue edit` with `--add-label`, `--remove-label`, `--title`, `--body`; `gh issue close` with a comment and `--reason "not planned"` (or `--duplicate-of` on newer gh); `gh label create` without `--force`. Never on PRs, never the opt-in label. | Issues: read and write (plus the triage permissions) |
+| `draft-pr` | Also: push agent branches (not the default branch, no force, no deletes, no tags); `gh pr create --draft` within `max_open_draft_prs` and `max_new_prs_per_day`; `gh pr edit` and `gh pr comment` on the agent's own draft PRs only. | Contents: read and write, Pull requests: read and write (plus the comment permissions) |
+
+Never allowed in any mode: non-draft PRs, `gh pr ready`, `gh pr merge`
+(including `--auto`), enabling auto-merge, pushing to the default branch,
+force-push, deleting branches, issues, labels or repos, changing repo
+settings, branch protection or rulesets, `gh api graphql`, releases,
+secrets and workflows.
+
+Closing issues: allowed in comment mode only through `gh issue close` with a
+comment and reason "not planned" (or `--duplicate-of`, which the gh 2.23 in
+the image does not have, so a duplicate is closed as "not planned" with a
+"Duplicate of #N" comment). Closing as completed, and closing or reopening
+through `gh api`, are denied: `gh issue close` is the one path, so the guard
+can insist on a comment and a reason. The skill limits closing further, to
+certain duplicates and issues the owner already marked as not planned.
+
+The token caveat, plainly: a fine-grained token has the same permissions on
+every repo it covers. One token for all four repos with Issues read and
+write can write issues in Super-Spaceguy-Shooter too, and a token covering
+other repos of the owner can write there. The per-repo mode limit comes only
+from the guard, and the guard can be bypassed by calling `/usr/bin/gh` or
+`/usr/bin/git` directly. The owner accepts this for their own repos. For a
+hard per-repo limit, use one token per permission level and restrict each
+to the repos at that level; this is not set up.
+
+The permission names above follow GitHub's fine-grained token settings.
+That creating and applying labels needs Issues write (and no separate
+permission) is taken from GitHub's documentation and has not been tested
+against these repos.
+
+### Draft PRs only
+
+The agent may only ever open draft PRs. GitHub behaviour, not verified
+against these repos' settings:
+
+- A draft PR cannot be merged until it is marked ready for review, and the
+  guard never marks one ready; the owner does.
+- Opening a draft PR does not automatically request reviews from code
+  owners.
+- Auto-merge cannot be enabled on a draft PR.
+
+Non-draft PRs may be allowed later, per repo, and only for repos whose
+branch protection requires the owner's approval before merging.
 
 ## How decisions work
 
@@ -245,14 +310,23 @@ ignored).
 Selection is deterministic Python; the agent only executes:
 
 - `spare-change task next` prints the next open issue as JSON (repo, number,
-  title, url, effective mode, repo notes, report path, clone directory). It
-  walks repos by priority, skips issues already triaged unless their
-  `updatedAt` changed since, keeps returning the current issue until it is
-  done (so a restarted agent resumes), and prints nothing when all are done.
-  It uses read-only `gh issue list` calls.
-- `spare-change task template` prints the report template.
+  title, url, effective `mode`, `may_comment`, the comment marker, repo
+  notes, report path, comment draft path, clone directory). It walks repos
+  by priority, skips issues already triaged unless their `updatedAt` changed
+  since, keeps returning the current issue until it is done (so a restarted
+  agent resumes), and prints nothing when all are done. It uses read-only
+  `gh issue list` calls.
+- `spare-change task template` prints the report template;
+  `spare-change task comment-template` prints the GitHub comment template.
 - `spare-change task done --repo X --issue N --report PATH` records
-  completion; it rejects reports with missing sections.
+  completion; it rejects reports with missing sections. In comment mode the
+  agent adds `--comment-url URL` (and `--comment-action updated` when it
+  edited an earlier triage comment), `--labels a,b` and `--closed-as
+  not-planned|duplicate` for the writes it made. These are refused for a
+  repo whose effective mode is triage. After any write, `task done` reads
+  the issue's `updatedAt` again, so the agent's own comment does not make
+  the issue look changed. A human comment between pick and done is then
+  missed until the next change.
 
 All open issues are triaged, not only labeled ones. Reports go to
 `~/.spare-change/triage/<owner>__<repo>/<number>.md` on the volume and list:
@@ -261,6 +335,14 @@ repo's own scheme), size, risk, whether it is a good `agent-ok` candidate,
 open questions for the owner, and a suggested next step. `make triage-report`
 lists them.
 
+In comment mode the agent also posts a short triage comment on the issue,
+marked as an automated triage by the owner's agent and starting with the
+hidden marker `<!-- spare-change:triage v1 -->`. There is at most one per
+issue: on re-triage the agent finds its earlier comment by the marker and
+edits it in place. It applies suggested labels that already exist in the
+repo, and creates a label only when the report suggests one the repo lacks.
+The comment draft is kept next to the report as `<number>.comment.md`.
+
 ## Event log
 
 `~/.spare-change/events.jsonl` is an append-only log, one JSON object per line:
@@ -268,7 +350,9 @@ lists them.
 (written only when the decision, action or reasons change, plus an hourly
 heartbeat), `dispatcher.started`, `dispatcher.stopped`, `agent.created`,
 `agent.started`, `agent.stopped` (with reasons), `task.picked`, `task.done`
-(with the report path), `guard.denied` and `error`. Anything that looks like
+(with the report path and whether a comment was posted), `issue.commented`
+(comment URL, created or updated), `issue.labeled`, `issue.closed`,
+`guard.denied` and `error`. Anything that looks like
 a token is redacted before writing. The file rotates at 5 MB, keeping three
 old copies. `spare-change event emit TYPE --data JSON` appends an event.
 
@@ -283,6 +367,7 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make agent`, `seed`, `attach` | `spare-change agent create`, `seed`, `attach` |
 | `make triage-report` | `spare-change task reports` |
 | `make shell` | a login shell in the container (guard wrappers on PATH) |
+| (none) | `spare-change guard --check [--offline] gh\|git ARGS`: print the guard's verdict for a call without running it; `--offline` skips the checks that call GitHub and lists them |
 | `make test`, `lint`, `fmt` | pytest, ruff check plus ruff format --check, ruff format plus autofix |
 | `make shellcheck` | shellcheck on the shell scripts, including the host recorder |
 
@@ -291,26 +376,39 @@ promptly on SIGTERM.
 
 ## Safety model
 
-- Triage mode makes no writes to GitHub. The skill says so, and the guard
-  enforces it for `gh` and `git` calls made through PATH.
 - The guard: `/opt/spare-change/bin/gh` and `git` are wrappers that run
-  `spare-change guard gh|git ...`, which checks the call against the effective
-  mode and then runs `/usr/bin/gh` or `/usr/bin/git`. Denials print a clear
-  message and log a `guard.denied` event. In triage mode it allows only
-  `gh issue list/view`, `repo view/clone`, `pr list/view`, `label list`,
-  `auth status` and `api` with GET; and git reads plus clone, fetch, pull,
-  checkout and branch inside `~/workspace`. Push is denied. The rules for
-  comment and draft-pr modes (draft-only PRs, open-draft and per-day limits,
-  no push to the default branch, no force-push, no `pr ready` or `pr merge`)
-  are implemented as data and tested but not used yet.
+  `spare-change guard gh|git ...`, which checks the call and then runs
+  `/usr/bin/gh` or `/usr/bin/git`. Denials print a clear message and log a
+  `guard.denied` event. The rules are data in `src/spare_change/guard.py`
+  (`GH_READ`, `GH_WRITES`, `GH_NEVER`, `API_WRITES`, `API_NEVER`, git
+  tables) and follow the "Modes" table.
+- Per-repo enforcement: reads are allowed for any repo. Every write is
+  resolved to one target repo, in this order: an issue or PR URL argument,
+  `-R/--repo`, `GH_REPO`, then the GitHub remote of the working directory
+  (only if all its GitHub remotes point to the same repo). A URL that
+  disagrees with `-R`, targets in two repos, or no repo at all is denied. The
+  write is then judged by that repo's effective mode; repos not in the
+  config are read-only. For `gh api`, the method (the last `-X`, or POST
+  when fields are given) and the `repos/OWNER/REPO/...` path decide, with
+  `{owner}/{repo}` placeholders resolved like the working directory; any
+  non-GET call must match an allowed endpoint (comment on an issue, edit the
+  agent's own marked triage comment).
+- Write commands have a flag allow list, so an unknown flag is denied, and
+  extra checks: the target is an issue and not a PR (one read-only
+  `gh api` call), the opt-in label is never added, removed or created,
+  closing needs a comment and reason "not planned", and only a comment that
+  already carries the marker and was written by the token user may be
+  edited, keeping the marker.
 - The wrappers are first on PATH for login and interactive shells and for the
   agent (set with `--env PATH=...` at create). The dispatcher process itself
   does not use them, because mngr needs plain git.
 - The guard can be bypassed by calling the real binary by absolute path
-  (`/usr/bin/gh`, `/usr/bin/git`). It is a guard rail, not a sandbox. The real
-  backstop is the token scope: for triage, a fine-grained `GH_TOKEN` limited
-  to the listed repos with read-only Issues, Contents, Metadata and Pull
-  requests.
+  (`/usr/bin/gh`, `/usr/bin/git`). It is a guard rail, not a sandbox. The
+  token's permissions are the hard limit, and they apply equally to every
+  repo the token covers (see "Modes").
+- The wrappers are first on PATH for login and interactive shells and for the
+  agent (set with `--env PATH=...` at create). The dispatcher process itself
+  does not use them, because mngr needs plain git.
 - Tokens live in `.env` (git-ignored) and the container environment. They are
   passed to mngr by name only (`--pass-env`), never logged, and redacted from
   events and error messages.
@@ -331,7 +429,11 @@ promptly on SIGTERM.
   written its file, there is no reading and every tick logs
   `decision=NODATA`. Use `make agent` and `make seed`, or use Claude Code on
   the host.
-- The guard is bypassable (see above); the token scope is the real limit.
+- The guard is bypassable (see above); the token's permissions are the real
+  limit, and they are the same for every repo the token covers.
+- Comment mode has not been tried live: the guard rules are tested with fake
+  gh and git answers only, and the skill's comment flow has not run against
+  GitHub.
 - `model` applies when the agent is created. mngr stores the agent command, so
   it should persist across stop and start; that has been read in the mngr
   source but not verified live.

@@ -1,7 +1,8 @@
 # Roadmap
 
 Notes only. Nothing here is implemented yet, except the first host-side piece
-named below.
+named below. Comment mode (see README, "Modes") is implemented and enabled for
+three repos; its first live run is listed below.
 
 ## Host-side pieces
 
@@ -20,7 +21,8 @@ read-only mounts or volume reads in one direction.
   mount point, or a read-only export), never by giving the container access
   to the host.
 - The container gets no access to host D-Bus or any notification socket.
-- Events that toast: `task.picked`, a PR opened (future `pr.opened` event),
+- Events that toast: `task.picked`, `issue.commented` and `issue.closed`, a
+  PR opened (future `pr.opened` event),
   `agent.started` and `agent.stopped` with their reasons, and `error`.
 - Respect the dedupe already in the log (decisions are written only on
   change, plus an hourly heartbeat); add a quiet-hours setting on the host.
@@ -43,10 +45,23 @@ read-only mounts or volume reads in one direction.
 ## Review inbox
 
 - A queue of triage reports waiting for the owner.
-- Actions per report: approve, edit, or discard. Approving could, as a
-  separate explicit step, apply the suggested labels or add `agent-ok`.
+- Actions per report: approve, edit, or discard. In comment-mode repos the
+  agent already applies existing suggested labels and posts its comment;
+  approving could, as a separate explicit step, add `agent-ok` or create
+  labels the agent did not.
 - Any write to GitHub from the inbox is done by the owner's action, not the
   agent's.
+
+## Comment mode, first live run
+
+- Watch the first comments on exprforge, FunBunRun and Simcockify: wording,
+  length, labels chosen, and that a re-triage edits the earlier comment
+  instead of adding one.
+- Check live that the guard's `gh api` reads (issue versus PR, comment
+  author) work with the real token, and that `gh issue comment` prints the
+  comment URL that `task done --comment-url` expects.
+- Consider per-level tokens (one restricted to the comment-mode repos) so
+  the per-repo limit does not rest on the guard alone.
 
 ## Draft-PR mode spike
 
@@ -63,6 +78,8 @@ read-only mounts or volume reads in one direction.
   until the owner is closely involved.
 - The guard rules for draft-pr mode already exist and are tested; they need a
   live trial with a token that has write access to one test repo first.
+- Non-draft PRs stay out of scope. If ever allowed, it is per repo and only
+  where branch protection requires the owner's approval to merge.
 
 ## Docker CI build
 
