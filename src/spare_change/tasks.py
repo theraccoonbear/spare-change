@@ -25,7 +25,8 @@ A held issue is skipped like a done one.
 One-issue mode (env SPARE_CHANGE_ONE_ISSUE=owner/repo#N): `task next` returns
 only that issue, and nothing once it is done or held.
 
-All GitHub access here is read only and uses the real gh binary.
+All GitHub access here is read only. gh calls go to the GitHub broker
+(spare_change.ghexec.run); this process holds no GitHub token.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import events, paths
+from spare_change import events, ghexec, paths
 from spare_change.config import Config, RepoConfig, mode_at_least
 from spare_change.guard import REAL, TRIAGE_MARKER, hold_writes
 
@@ -144,9 +145,7 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 
 def default_runner(argv: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, check=False
-    )
+    return ghexec.run(argv, timeout=120)
 
 
 def key(repo: str, number: int) -> str:
@@ -329,10 +328,9 @@ def next_task(
         except TaskError as exc:
             failures.append(str(exc))
     if len(failures) == len(repos):
-        token = "set" if os.environ.get("GH_TOKEN") else "unset"
         msg = (
-            f"could not list issues in any of the {len(repos)} repos (GH_TOKEN is {token})."
-            f" First error: {failures[0]}"
+            f"could not list issues in any of the {len(repos)} repos (is the GitHub broker"
+            f" running?). First error: {failures[0]}"
         )
         events.emit("error", {"where": "task.next", "message": msg}, source="cli")
         raise TaskError(msg)

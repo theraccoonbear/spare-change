@@ -127,10 +127,12 @@ RUN ln -s /opt/claude/claude /usr/local/bin/claude \
 COPY --from=gh-dl /gh /usr/bin/gh
 RUN gh --version | grep -q "^gh version ${GH_VERSION} "
 
-# spare-change: the venv from app-build, the CLI on PATH, and the gh/git guard
-# wrappers in /opt/spare-change/bin. The wrappers are put first on PATH for
-# login and interactive shells (the agent's), not for the dispatcher process,
-# because mngr itself needs plain git.
+# spare-change: the venv from app-build, the CLI on PATH, and the gh/git
+# wrappers in /opt/spare-change/bin (gh: broker client; git: local guard). The
+# wrappers are put first on PATH for login and interactive shells (the
+# agent's), not for the dispatcher process, because mngr itself needs plain
+# git. /run/spare-change (broker socket) and /var/lib/spare-change/broker
+# (broker state) are volume mount points; their ownership seeds the volumes.
 COPY --from=app-build /opt/spare-change/venv /opt/spare-change/venv
 COPY guard/gh guard/git /opt/spare-change/bin/
 COPY guard/profile.sh /etc/profile.d/spare-change-guard.sh
@@ -141,7 +143,9 @@ RUN ln -s /opt/spare-change/venv/bin/spare-change /usr/local/bin/spare-change \
     && spare-change --version \
     && mkdir -p /etc/spare-change /home/agent/.claude/skills/spare-change-triage \
         /home/agent/workspace /home/agent/.spare-change \
-    && chown -R agent:agent /home/agent
+        /run/spare-change /var/lib/spare-change/broker \
+    && chown -R agent:agent /home/agent /run/spare-change /var/lib/spare-change/broker \
+    && chmod 700 /run/spare-change /var/lib/spare-change/broker
 
 USER agent
 WORKDIR /home/agent

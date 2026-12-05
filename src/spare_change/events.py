@@ -33,6 +33,12 @@ KNOWN_TYPES = (
     "issue.labeled",
     "issue.closed",
     "guard.denied",
+    "broker.started",
+    "broker.allowed",
+    "broker.denied",
+    "broker.registered",
+    "broker.revoked",
+    "token.expiring",
     "error",
 )
 
@@ -44,6 +50,7 @@ _SECRET_PATTERNS = (
     re.compile(r"sk-ant-[A-Za-z0-9_-]+"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]+"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]+"),
+    re.compile(r"\bsccap_[A-Za-z0-9_-]+"),
     re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),
 )
 
@@ -52,7 +59,13 @@ def redact(text: str) -> str:
     """Replace anything that looks like a token with [REDACTED]."""
     for pat in _SECRET_PATTERNS:
         text = pat.sub("[REDACTED]", text)
-    for var in ("CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY"):
+    for var in (
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "SPARE_CHANGE_CAPABILITY",
+    ):
         value = os.environ.get(var, "")
         if len(value) >= 8:
             text = text.replace(value, "[REDACTED]")

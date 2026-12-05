@@ -104,7 +104,7 @@ def test_failing_repo_skipped_with_warning(events_lines):
 
 def test_all_repos_failing_raises():
     gh = FakeGh({}, fail={"o/low", "o/high", "o/capped"})
-    with pytest.raises(tasks.TaskError, match="any of the 3 repos \\(GH_TOKEN is unset\\)"):
+    with pytest.raises(tasks.TaskError, match=r"any of the 3 repos \(is the GitHub broker"):
         tasks.next_task(CFG, gh)
 
 

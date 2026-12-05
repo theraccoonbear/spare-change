@@ -131,7 +131,7 @@ def test_git_push_denied_in_comment_mode(tmp_path):
     )
     v = check_git(["push", "origin", "agent/x"], c)
     assert not v.allowed
-    assert "needs mode draft-pr" in v.reason
+    assert "git push is not supported" in v.reason
 
 
 # --- repo resolution ------------------------------------------------------------
@@ -481,7 +481,7 @@ def test_hold_off_values():
         assert check_gh(HELD_WRITES[0], real(env=env)).allowed
 
 
-def test_hold_denies_git_push(tmp_path):
+def test_git_push_denied_held_or_not(tmp_path):
     repo = tmp_path / "workspace" / "repos" / "x"
     repo.mkdir(parents=True)
     cfg = parse_config(
@@ -489,6 +489,6 @@ def test_hold_denies_git_push(tmp_path):
     )
     runner = FakeRunner(remote="https://github.com/o/d.git")
     args = ["push", "origin", "agent/x"]
-    assert check_git(args, ctx(cfg=cfg, tmp_path=tmp_path, cwd=repo, runner=runner)).allowed
-    v = check_git(args, ctx(cfg=cfg, tmp_path=tmp_path, cwd=repo, runner=runner, env=HOLD))
-    assert not v.allowed and "held for owner review" in v.reason
+    for env in (None, HOLD):
+        v = check_git(args, ctx(cfg=cfg, tmp_path=tmp_path, cwd=repo, runner=runner, env=env))
+        assert not v.allowed and "git push is not supported" in v.reason

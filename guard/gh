@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
-# Guard wrapper: checks this gh call against the autonomy mode in config.toml,
-# then runs the real binary (/usr/bin/gh). Installed ahead of /usr/bin on PATH.
-exec /usr/local/bin/spare-change guard gh "$@"
+# gh wrapper: a client of the GitHub broker. It sends the call (with this
+# agent's capability) over the broker socket; the broker checks it against
+# the autonomy policy and runs the real gh with the token. No token here.
+exec /usr/local/bin/spare-change gh "$@"

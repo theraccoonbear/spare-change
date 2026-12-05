@@ -81,8 +81,16 @@ read-only mounts or volume reads in one direction.
 - Super-Spaceguy-Shooter is written in BASIC and needs a BASIC toolchain
   (likely QB64) in whatever image builds it. It stays at `max_mode = "triage"`
   until the owner is closely involved.
-- The guard rules for draft-pr mode already exist and are tested; they need a
-  live trial with a token that has write access to one test repo first.
+- The gh guard rules for draft-pr mode already exist and are tested; they
+  need a live trial with a token that has write access to one test repo
+  first.
+- Pushes go through the GitHub broker. The agent has no Git credentials and
+  the local git guard denies every `git push`. Draft-PR pushes need a broker
+  operation that receives the commits from the agent (for example a bundle
+  of the agent branch), checks them against the push rules (agent branch
+  only, never the default branch, no force, no deletes, no tags) and pushes
+  with the token. The earlier local push rules (in `guard.py` before the
+  broker change, with their tests) are the starting point.
 - Non-draft PRs stay out of scope. If ever allowed, it is per repo and only
   where branch protection requires the owner's approval to merge.
 

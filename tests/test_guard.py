@@ -164,19 +164,21 @@ def test_triage_git(tmp_path):
 @pytest.mark.parametrize(
     "cmd,fragment",
     [
-        ("push", "needs mode draft-pr"),
-        ("push origin feature", "needs mode draft-pr"),
-        ("commit -m x", "needs mode draft-pr"),
-        ("add .", "needs mode draft-pr"),
+        ("push", "git push is not supported"),
+        ("push origin feature", "no Git credentials"),
         ("config user.name x", "may only read"),
-        ("remote add evil https://x", "may only list"),
         ("-c core.sshCommand=evil fetch", "-c core.sshCommand is not allowed"),
         ("-c alias.x=!sh status", "is not allowed"),
         ("--git-dir=/tmp/x status", "not allowed"),
-        ("filter-branch", "never allowed"),
+        ("send-email x", "not allowed"),
+        ("daemon", "not allowed"),
         ("clone --upload-pack=evil https://github.com/o/r", "--upload-pack"),
+        ("clone -u evil https://github.com/o/r", "-u"),
+        ("clone --template=/x https://github.com/o/r", "--template"),
         ("clone --config core.fsmonitor=evil https://github.com/o/r", "--config core.fsmonitor"),
-        ("frobnicate", "not on the allow list"),
+        ("fetch --upload-pack=evil origin", "--upload-pack"),
+        ("ls-remote --upload-pack evil origin", "--upload-pack"),
+        ("archive --remote=x --exec=evil HEAD", "--exec"),
     ],
 )
 def test_triage_git_denied(tmp_path, cmd, fragment):
@@ -186,17 +188,24 @@ def test_triage_git_denied(tmp_path, cmd, fragment):
     assert fragment in v.reason
 
 
-def test_triage_git_local_ops_only_in_workspace(tmp_path):
+def test_git_local_ops_allowed_anywhere_without_credentials(tmp_path):
+    """No credentials: local operations and clones are allowed in any mode and
+    any directory; only network writes and config execution are denied."""
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     c = ctx(tmp_path=tmp_path, cwd=outside)
-    for cmd in ("checkout main", "branch x", "fetch", "clone https://github.com/o/r"):
+    for cmd in (
+        "checkout main",
+        "branch x",
+        "fetch",
+        "clone https://github.com/o/r",
+        "commit -m x",
+        "add .",
+        "remote add other https://github.com/o/r",
+        "filter-branch",
+    ):
         v = check_git(cmd.split(), c)
-        assert not v.allowed, cmd
-        assert "only allowed inside" in v.reason
-    assert check_git(["status"], c).allowed
-    v = check_git(["clone", "https://github.com/o/r", str(tmp_path / "workspace" / "r")], c)
-    assert v.allowed
+        assert v.allowed, (cmd, v.reason)
 
 
 # --- comment mode: see test_guard_modes.py ------------------------------------
@@ -284,41 +293,14 @@ def test_draft_pr_never(cmd):
 
 
 @pytest.mark.parametrize(
-    "cmd,allowed,fragment",
-    [
-        ("push origin agent/issue-1-fix", True, ""),
-        ("push -u origin agent/issue-1-fix", True, ""),
-        ("push origin HEAD:refs/heads/agent/x", True, ""),
-        ("push origin main", False, "default branch"),
-        ("push origin master", False, "default branch"),
-        ("push origin feature:trunk", False, "default branch"),
-        ("push --force origin agent/x", False, "--force"),
-        ("push -f origin agent/x", False, "-f"),
-        ("push --force-with-lease origin agent/x", False, "--force-with-lease"),
-        ("push origin +agent/x", False, "force push"),
-        ("push origin v1:refs/tags/v1", False, "only update branches"),
-        ("push origin :agent/x", False, "deleting"),
-        ("push --delete origin agent/x", False, "--delete"),
-        ("push --tags origin", False, "--tags"),
-        ("push origin", False, "explicit remote"),
-    ],
+    "cmd",
+    ["push origin agent/x", "push -u origin agent/x", "push --force origin main", "push"],
 )
-def test_draft_pr_push(tmp_path, cmd, allowed, fragment):
-    (tmp_path / "workspace" / "repos" / "o__drafty").mkdir(parents=True)
-    c = ctx(mode="draft-pr", tmp_path=tmp_path, runner=FakeRunner(head="origin/trunk"))
-    v = check_git(cmd.split(), c)
-    assert v.allowed is allowed, v.reason
-    assert fragment in v.reason
-
-
-def test_draft_pr_push_needs_draft_pr_repo(tmp_path):
-    (tmp_path / "workspace" / "repos" / "o__drafty").mkdir(parents=True)
-    runner = FakeRunner(remote="https://github.com/o/commenty")
-    v = check_git(
-        ["push", "origin", "agent/x"], ctx(mode="draft-pr", tmp_path=tmp_path, runner=runner)
-    )
+def test_git_push_never_supported_yet(tmp_path, cmd):
+    """Pushes for draft PRs will go through the broker; until then all are denied."""
+    v = check_git(cmd.split(), ctx(mode="draft-pr", tmp_path=tmp_path))
     assert not v.allowed
-    assert "effective mode for o/commenty is comment" in v.reason
+    assert "git push is not supported" in v.reason
 
 
 def test_draft_pr_local_ops(tmp_path):
@@ -333,15 +315,27 @@ def test_draft_pr_local_ops(tmp_path):
 
 def test_run_guard_denies_with_message_and_event(make_config, capsys, events_lines):
     make_config(autonomy={"mode": "triage"})
-    rc = guard.run_guard("gh", ["pr", "create", "--title", "x", "--body", "y"])
+    rc = guard.run_guard("git", ["config", "core.pager", "x"])
     assert rc == guard.DENIED_EXIT
     err = capsys.readouterr().err
-    assert "spare-change guard: denied `gh pr create --title x --body y` (mode triage)" in err
+    assert "spare-change guard: denied `git config core.pager x` (mode triage)" in err
     evs = [e for e in events_lines() if e["type"] == "guard.denied"]
     assert len(evs) == 1
     assert evs[0]["source"] == "guard"
-    assert evs[0]["data"]["tool"] == "gh"
-    assert "needs mode draft-pr" in evs[0]["data"]["reason"]
+    assert evs[0]["data"]["tool"] == "git"
+    assert "may only read" in evs[0]["data"]["reason"]
+
+
+def test_run_guard_gh_goes_to_broker_client(make_config, monkeypatch):
+    """Outside the broker, gh is never run locally: the call goes to the broker."""
+    make_config()
+    seen = {}
+    monkeypatch.setattr(guard.os, "execv", lambda *a: seen.setdefault("execv", a))
+    from spare_change import client
+
+    monkeypatch.setattr(client, "main", lambda args: seen.setdefault("client", args) and 0)
+    guard.run_guard("gh", ["issue", "list"])
+    assert seen == {"client": ["issue", "list"]}
 
 
 def test_run_guard_fails_closed_without_config(tmp_path, monkeypatch, capsys):
@@ -361,11 +355,8 @@ def test_run_guard_execs_real_binary_when_allowed(make_config, monkeypatch):
 
     monkeypatch.setattr(guard.os, "execv", fake_execv)
     with pytest.raises(SystemExit):
-        guard.run_guard("gh", ["issue", "list", "-R", "o/r", "--limit", "1"])
-    assert seen == {
-        "path": "/usr/bin/gh",
-        "argv": ["gh", "issue", "list", "-R", "o/r", "--limit", "1"],
-    }
+        guard.run_guard("git", ["log", "--oneline", "-1"])
+    assert seen == {"path": "/usr/bin/git", "argv": ["git", "log", "--oneline", "-1"]}
 
 
 def test_redacts_tokens_in_denial(make_config, capsys, events_lines):

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
-# Guard wrapper: checks this git call against the autonomy mode in config.toml,
-# then runs the real binary (/usr/bin/git). Installed ahead of /usr/bin on PATH.
+# Guard wrapper: checks this git call locally (no network writes, nothing that
+# executes configuration), then runs the real binary (/usr/bin/git). The agent
+# has no Git credentials; clones of the public repos use plain https.
 exec /usr/local/bin/spare-change guard git "$@"

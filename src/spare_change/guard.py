@@ -1,6 +1,14 @@
-"""Guard for gh and git: wrappers in /opt/spare-change/bin call
-`spare-change guard gh|git ARGS...`, which checks the call and then execs the
-real binary by absolute path.
+"""Guard policy for gh and git.
+
+gh: the agent's gh wrapper (/opt/spare-change/bin/gh) is a client of the
+GitHub broker (spare_change.client). The broker evaluates this policy with
+the caller's registered identity (hold, one-issue target, read-only) and only
+then runs the real gh with the token. The agent never holds the token.
+
+git: the wrapper runs `spare-change guard git ARGS...` locally, which checks
+the call and execs /usr/bin/git. The agent has no Git credentials, so the git
+rules only deny network writes (push) and operations that execute
+configuration (config writes, clone --upload-pack/--template, unsafe -c keys).
 
 Modes are ordered triage < comment < draft-pr. The effective mode for a repo
 is min(autonomy.mode, repo.mode); repos not in the config are read-only
@@ -13,12 +21,15 @@ The rules are data: GH_READ, GH_WRITES, GH_NEVER, API_WRITES, API_NEVER and
 the git tables below. Write commands also have a flag allow list, so an
 unknown flag is denied rather than passed through.
 
-Hold mode: when env SPARE_CHANGE_HOLD_WRITES=1, every GitHub write (gh write
-commands, non-GET gh api calls and git push) is denied before any other check,
-so the agent's drafts wait for the owner (`spare-change task post`).
+Hold mode: when the identity is held (the broker sets SPARE_CHANGE_HOLD_WRITES=1
+in the evaluation context), every GitHub write (gh write commands and non-GET
+gh api calls) is denied before any other check, so the agent's drafts wait for
+the owner (`spare-change task post`). A read-only identity (the dispatcher's)
+is denied every write the same way. A one-issue identity may write only to its
+own issue.
 
-This is a convenience layer, not a sandbox: the agent can call /usr/bin/gh or
-/usr/bin/git directly. The token's own permissions are the hard limit.
+Calling /usr/bin/gh directly bypasses nothing: without the token it can only
+make unauthenticated public reads.
 """
 
 from __future__ import annotations
@@ -33,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import events, paths
+from spare_change import events, ghexec, paths
 from spare_change.config import Config, ConfigError, load_config, mode_at_least
 
 REAL = {"gh": "/usr/bin/gh", "git": "/usr/bin/git"}
@@ -66,9 +77,8 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 
 def default_runner(argv: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, check=False
-    )
+    """gh via the broker (or directly inside the broker); git locally."""
+    return ghexec.run(argv, timeout=60)
 
 
 @dataclass
@@ -90,6 +100,9 @@ class Context:
     env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
     # False: skip checks that call GitHub (dry evaluation without a token).
     network: bool = True
+    # Set by the broker from the caller's registered identity.
+    read_only: bool = False
+    only_issue: tuple[str, int] | None = None
 
 
 # --- gh rules ------------------------------------------------------------------
@@ -551,6 +564,13 @@ def _check(name: str, call: Call, ctx: Context) -> str | None:
             return (
                 "only the agent's own triage comment (with the spare-change marker) may be edited"
             )
+        if ctx.only_issue is not None:
+            want = f"/{ctx.only_issue[0]}/issues/{ctx.only_issue[1]}#".lower()
+            if want not in (data.get("html_url") or "").lower():
+                return (
+                    f"this agent may edit only its comment on"
+                    f" {ctx.only_issue[0]}#{ctx.only_issue[1]}"
+                )
         return None
     if name == "body_has_marker":
         if call.flags.get("input"):
@@ -582,6 +602,13 @@ def _run_checks(checks: tuple[str, ...], call: Call, ctx: Context, mode: str) ->
 
 
 def _hold_denial(label: str, ctx: Context) -> Verdict | None:
+    if ctx.read_only:
+        return Verdict(
+            False,
+            f"{label}: this identity is read-only; GitHub writes run only on the owner path"
+            " in the broker container",
+            "read-only",
+        )
     if not hold_writes(ctx.env):
         return None
     return Verdict(
@@ -603,6 +630,21 @@ def _mode_denial(label: str, need: str, repo: str, ctx: Context) -> Verdict | No
     if listed is None:
         where += " (not in config: read-only)"
     return Verdict(False, f"{label} needs mode {need}; {where}", mode, repo)
+
+
+def _one_issue_denial(label: str, repo: str, numbers: list[int], target: str, ctx: Context):
+    """A one-issue identity may write only to its issue (labels: its repo)."""
+    if ctx.only_issue is None:
+        return None
+    want_repo, want_n = ctx.only_issue
+    msg = f"{label}: this agent may write only to {want_repo}#{want_n}"
+    if repo.lower() != want_repo.lower():
+        return Verdict(False, msg, ctx.cfg.effective_mode(repo), repo)
+    if target == "name":
+        return None
+    if target != "issue" or not numbers or any(n != want_n for n in numbers):
+        return Verdict(False, msg, ctx.cfg.effective_mode(repo), repo)
+    return None
 
 
 def _resolve_targets(
@@ -674,7 +716,9 @@ def _check_gh_write(cmd: str, sub: str, spec: WriteSpec, args: list[str], ctx: C
         return Verdict(False, err or f"{label}: no repo")
     listed = cfg.repo(repo)
     repo = listed.name if listed else repo
-    denial = _mode_denial(label, spec.min_mode, repo, ctx)
+    denial = _mode_denial(label, spec.min_mode, repo, ctx) or _one_issue_denial(
+        label, repo, numbers, spec.target, ctx
+    )
     if denial:
         return denial
     call = Call(label, flags, pos, repo, numbers, args)
@@ -707,14 +751,14 @@ def _check_api(args: list[str], ctx: Context) -> Verdict:
         return Verdict(False, "gh api with a method override header is not allowed")
     body = any(flags.get(f) for f in ("raw-field", "field", "input"))
     method = (_last(flags, "method") or ("POST" if body else "GET")).upper()
+    host = _last(flags, "hostname")
+    if path is None or (host and host.lower() != "github.com"):
+        return Verdict(False, f"gh api {method}: only api.github.com is allowed")
     if method == "GET":
         return Verdict(True, "read")
     held = _hold_denial(f"gh api {method}", ctx)
     if held:
         return held
-    host = _last(flags, "hostname")
-    if path is None or (host and host.lower() != "github.com"):
-        return Verdict(False, f"gh api {method}: only api.github.com is allowed for writes")
     if "%" in path or any(seg in (".", "..") for seg in path.split("/")):
         return Verdict(False, f"gh api {method}: encoded or relative path segments are not allowed")
     if "{owner}" in path or "{repo}" in path:
@@ -740,6 +784,12 @@ def _check_api(args: list[str], ctx: Context) -> Verdict:
         if denial:
             return denial
         groups = m.groupdict()
+        if groups.get("number"):
+            denial = _one_issue_denial(label, repo, [int(groups["number"])], "issue", ctx)
+        elif ctx.only_issue and repo.lower() != ctx.only_issue[0].lower():
+            denial = _one_issue_denial(label, repo, [], "issue", ctx)
+        if denial:
+            return denial
         number = groups.get("number") or groups.get("comment")
         call = Call(label, flags, pos, repo, [int(number)] if number else [], args)
         return _run_checks(rule.checks, call, ctx, ctx.cfg.effective_mode(repo))
@@ -754,6 +804,10 @@ def check_gh(args: list[str], ctx: Context) -> Verdict:
     for key in ((cmd, sub), (cmd, None)):
         if key in GH_NEVER:
             return Verdict(False, GH_NEVER[key])
+    if (cmd, sub) == ("auth", "status") and any(
+        a in ("-t", "--show-token") or a.startswith("--show-token=") for a in args[2:]
+    ):
+        return Verdict(False, "printing tokens is never allowed")
     if cmd == "api":
         return _check_api(args, ctx)
     if (cmd, sub) in GH_READ or (cmd, None) in GH_READ:
@@ -766,27 +820,22 @@ def check_gh(args: list[str], ctx: Context) -> Verdict:
 
 # --- git rules -----------------------------------------------------------------
 
-# Read-only subcommands, allowed anywhere in any mode.
-GIT_READ = {
-    "log", "diff", "show", "status", "rev-parse", "ls-files", "blame", "grep",
-    "shortlog", "describe", "cat-file", "rev-list", "for-each-ref", "ls-remote",
-    "show-ref", "merge-base", "version", "help", "ls-tree", "name-rev",
-}  # fmt: skip
-# Local operations allowed in triage, only inside ~/workspace.
-GIT_LOCAL_TRIAGE = {"clone", "fetch", "pull", "checkout", "branch"}
-# More local operations for draft-pr, only inside ~/workspace.
-GIT_LOCAL_DRAFT = {
-    "add", "commit", "switch", "restore", "stash", "reset", "rebase", "merge",
-    "cherry-pick", "rm", "mv", "init", "worktree", "tag", "apply",
-}  # fmt: skip
+# The agent has no Git credentials (clones of the public repos use plain https),
+# so the local git guard denies only network writes and operations that
+# execute configuration. Everything else is allowed anywhere.
+PUSH_DENIED = (
+    "git push is not supported: the agent has no Git credentials. Pushes for draft"
+    " PRs will go through the GitHub broker later (docs/ROADMAP.md)"
+)
 GIT_NEVER = {
-    "filter-branch": "history rewriting is never allowed",
-    "gc": "not allowed",
-    "daemon": "not allowed",
-    "send-email": "not allowed",
+    "send-email": "sending mail is not allowed",
+    "imap-send": "sending mail is not allowed",
+    "http-push": "pushing is not supported",
+    "daemon": "serving repositories is not allowed",
 }
 GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin"}
-GIT_REMOTE_READ = {"-v", "--verbose", "show", "get-url"}
+# Flags that make git run a program on the remote or local side.
+GIT_EXEC_FLAGS = {"--upload-pack", "--receive-pack", "--exec"}
 # `git -c key=value` is allowed only for keys that cannot run commands.
 GIT_C_ALLOWED = re.compile(
     r"^(credential\.|color\.|advice\.|user\.(name|email)$|init\.defaultbranch$|"
@@ -794,16 +843,11 @@ GIT_C_ALLOWED = re.compile(
     re.IGNORECASE,
 )
 _GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
-_PUSH_DENY_FLAGS = {
-    "-f", "--force", "--force-if-includes", "--mirror", "--all", "--tags", "--delete",
-    "-d", "--prune", "-o", "--push-option", "--receive-pack", "--exec",
-}  # fmt: skip
 _CLONE_VALUE_FLAGS = {
     "-b", "--branch", "-o", "--origin", "--depth", "--filter", "--reference", "-j",
     "--jobs", "--shallow-since", "--shallow-exclude", "--separate-git-dir", "-c", "--config",
 }  # fmt: skip
 _CLONE_DENY_FLAGS = {"-u", "--upload-pack", "--template"}
-PROTECTED_BRANCHES = {"main", "master"}
 
 
 def _under(path: Path, root: Path) -> bool:
@@ -849,130 +893,51 @@ def _parse_git_globals(args: list[str], ctx: Context) -> tuple[Path, list[str], 
     return cwd, args[i:], None
 
 
-def _clone_dest(rest: list[str], cwd: Path) -> tuple[Path | None, str | None]:
-    pos, skip = [], False
-    for tok in rest[1:]:
-        if skip:
-            skip = False
-            continue
-        if tok in _CLONE_DENY_FLAGS or tok.startswith(tuple(f + "=" for f in _CLONE_DENY_FLAGS)):
-            return None, f"git clone {tok.split('=')[0]} is not allowed"
-        if tok in _CLONE_VALUE_FLAGS:
-            skip = True
-            continue
-        if tok == "--":
-            continue
-        if tok.startswith("-"):
-            continue
-        pos.append(tok)
+def _clone_denial(rest: list[str]) -> str | None:
+    if not any(not t.startswith("-") for t in rest[1:]):
+        return "git clone needs a repository"
     for i, tok in enumerate(rest):
+        if tok in _CLONE_DENY_FLAGS or tok.startswith(tuple(f + "=" for f in _CLONE_DENY_FLAGS)):
+            return f"git clone {tok.split('=')[0]} is not allowed"
         key = None
         if tok in ("-c", "--config") and i + 1 < len(rest):
             key = rest[i + 1].split("=", 1)[0]
         elif tok.startswith("--config="):
             key = tok.split("=", 2)[1]
         if key is not None and not GIT_C_ALLOWED.match(key):
-            return None, f"git clone --config {key} is not allowed"
-    if not pos:
-        return None, "git clone needs a repository"
-    if len(pos) >= 2:
-        return (cwd / pos[1]).resolve(), None
-    name = pos[0].rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1].removesuffix(".git")
-    return (cwd / name).resolve(), None
-
-
-def _default_branch(ctx: Context, cwd: Path, remote: str) -> set[str]:
-    out = set(PROTECTED_BRANCHES)
-    proc = ctx.runner(
-        [REAL["git"], "-C", str(cwd), "symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD"]
-    )
-    if proc.returncode == 0 and proc.stdout.strip():
-        out.add(proc.stdout.strip().split("/", 1)[-1])
-    return out
-
-
-def _check_push(rest: list[str], cwd: Path, ctx: Context) -> Verdict:
-    held = _hold_denial("git push", ctx)
-    if held:
-        return held
-    if not mode_at_least(ctx.cfg.autonomy.mode, "draft-pr"):
-        return Verdict(
-            False, f"git push needs mode draft-pr; autonomy.mode is {ctx.cfg.autonomy.mode}"
-        )
-    pos = []
-    for tok in rest[1:]:
-        base = tok.split("=", 1)[0]
-        if base in _PUSH_DENY_FLAGS or tok.startswith("--force-with-lease"):
-            return Verdict(False, f"git push {base} is never allowed")
-        if tok.startswith("-"):
-            continue
-        pos.append(tok)
-    if len(pos) != 2:
-        return Verdict(
-            False, "git push needs an explicit remote and one branch: git push origin BRANCH"
-        )
-    remote, refspec = pos
-    if refspec.startswith("+"):
-        return Verdict(False, "force push (+refspec) is never allowed")
-    src, sep, dst = refspec.partition(":")
-    if sep and not src:
-        return Verdict(False, "deleting remote branches is never allowed")
-    dst = dst or src
-    if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
-        return Verdict(False, f"git push may only update branches, not {dst}")
-    dst = dst.removeprefix("refs/heads/")
-    repo = _origin_repo(ctx, cwd, remote)
-    if repo is None:
-        return Verdict(False, f"cannot tell which GitHub repo remote '{remote}' is")
-    mode = ctx.cfg.effective_mode(repo)
-    if not mode_at_least(mode, "draft-pr"):
-        return Verdict(
-            False, f"git push needs mode draft-pr; effective mode for {repo} is {mode}", mode, repo
-        )
-    if dst in _default_branch(ctx, cwd, remote) or dst == "HEAD":
-        return Verdict(False, f"pushing to the default branch ({dst}) is never allowed", mode, repo)
-    return Verdict(True, "allowed", mode, repo)
+            return f"git clone --config {key} is not allowed"
+    return None
 
 
 def check_git(args: list[str], ctx: Context) -> Verdict:
-    cwd, rest, err = _parse_git_globals(args, ctx)
+    _cwd, rest, err = _parse_git_globals(args, ctx)
     if err:
         return Verdict(False, err)
     if not rest:
         return Verdict(True, "help")
     sub = rest[0]
+    if sub == "push":
+        return Verdict(False, PUSH_DENIED)
     if sub in GIT_NEVER:
         return Verdict(False, f"git {sub}: {GIT_NEVER[sub]}")
-    if sub == "push":
-        return _check_push(rest, cwd, ctx)
-    if sub in GIT_READ:
-        return Verdict(True, "read")
     if sub == "config":
         if any(t in GIT_CONFIG_READ_FLAGS for t in rest[1:]):
             return Verdict(True, "read")
         return Verdict(False, "git config may only read (--get, --list)")
-    if sub == "remote":
-        if len(rest) == 1 or rest[1] in GIT_REMOTE_READ:
-            return Verdict(True, "read")
-        return Verdict(False, "git remote may only list or show remotes")
-    if sub in GIT_LOCAL_TRIAGE or sub in GIT_LOCAL_DRAFT:
-        if sub not in GIT_LOCAL_TRIAGE and not mode_at_least(ctx.cfg.autonomy.mode, "draft-pr"):
-            return Verdict(False, f"git {sub} needs mode draft-pr; mode is {ctx.cfg.autonomy.mode}")
-        target = cwd
-        if sub == "clone":
-            target, reason = _clone_dest(rest, cwd)
-            if reason:
-                return Verdict(False, reason)
-        if not _under(target, ctx.workspace):
-            return Verdict(False, f"git {sub} is only allowed inside {ctx.workspace}")
-        return Verdict(True, "local")
-    return Verdict(False, f"git {sub} is not on the allow list")
+    for tok in rest[1:]:
+        if tok.split("=", 1)[0] in GIT_EXEC_FLAGS:
+            return Verdict(False, f"git {sub} {tok.split('=', 1)[0]} is not allowed")
+    if sub == "clone":
+        reason = _clone_denial(rest)
+        if reason:
+            return Verdict(False, reason)
+    return Verdict(True, "local")
 
 
 # --- entry point ---------------------------------------------------------------
 
 
-def _deny(tool: str, args: list[str], verdict: Verdict, mode: str) -> int:
+def denial_message(tool: str, args: list[str], verdict: Verdict, mode: str) -> str:
     shown = " ".join([tool, *args])
     shown = events.redact(shown if len(shown) <= 200 else shown[:200] + "...")
     hint = (
@@ -981,11 +946,14 @@ def _deny(tool: str, args: list[str], verdict: Verdict, mode: str) -> int:
         else "this agent runs with limited GitHub permissions; record the intended action"
         " in your notes instead."
     )
-    print(
+    return (
         f"spare-change guard: denied `{shown}` (mode {mode}): {verdict.reason}.\n"
-        f"spare-change guard: {hint}",
-        file=sys.stderr,
+        f"spare-change guard: {hint}\n"
     )
+
+
+def _deny(tool: str, args: list[str], verdict: Verdict, mode: str) -> int:
+    sys.stderr.write(denial_message(tool, args, verdict, mode))
     events.emit(
         "guard.denied",
         {
@@ -1039,6 +1007,11 @@ def run_guard(tool: str, args: list[str]) -> int:
     if tool not in REAL:
         print(f"spare-change guard: unknown tool {tool}", file=sys.stderr)
         return 2
+    if tool == "gh" and not ghexec.is_broker():
+        # gh policy is evaluated in the broker, which holds the token.
+        from spare_change import client
+
+        return client.main(args)
     try:
         cfg = load_config()
     except ConfigError as exc:

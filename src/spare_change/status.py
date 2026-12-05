@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import TextIO
 
-from spare_change import events, paths, tasks
+from spare_change import client, events, paths, tasks
 from spare_change.config import Config, config_path
 from spare_change.decide import decide
 from spare_change.dispatcher import RunState, plan_action, secret_state
@@ -19,8 +19,28 @@ def _ts(epoch) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(epoch)))
 
 
+def broker_lines(info_fn=None) -> list[str]:
+    """The broker section: reachability and the GitHub token's expiry."""
+    try:
+        info = (info_fn or (lambda: client.call("info")))()
+    except client.ClientError as exc:
+        return [f"broker: unreachable ({exc})"]
+    tok = info.get("token") or {}
+    exp = (tok.get("expires") or "")[:10]
+    lines = [f"broker: reachable  identity={info.get('name')} role={info.get('role')}"]
+    if exp:
+        lines.append(f"github token expires: {exp}  days_left: {tok.get('days_left')}")
+    elif tok.get("checked_at"):
+        lines.append("github token expires: no expiry header seen")
+    else:
+        lines.append("github token expires: not checked yet")
+    if tok.get("error"):
+        lines.append(f"github token check error: {tok['error']}")
+    return lines
+
+
 def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str | None = None,
-           agent_state: str | None = None) -> int:  # fmt: skip
+           agent_state: str | None = None, broker_info=None) -> int:  # fmt: skip
     mngr = mngr or Mngr()
     w = out.write
     d, b, s, a = cfg.dispatcher, cfg.budget, cfg.schedule, cfg.autonomy
@@ -45,7 +65,11 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     w(f"method: model={cfg.method.model} require_repro={cfg.method.require_repro}")
     w(f" one_issue_at_a_time={cfg.method.one_issue_at_a_time}\n")
     w(f"secrets: CLAUDE_CODE_OAUTH_TOKEN={secret_state('CLAUDE_CODE_OAUTH_TOKEN')}")
-    w(f" GH_TOKEN={secret_state('GH_TOKEN')}\n")
+    w(" GH_TOKEN=broker only\n")
+
+    w("\n== github broker\n")
+    for line in broker_lines(broker_info):
+        w(line + "\n")
 
     w("\n== usage\n")
     reading = mngr_reading = None

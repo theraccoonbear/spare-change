@@ -3,14 +3,18 @@ COMPOSE ?= $(CONTAINER) compose
 SVC := spare-change
 DEV_IMAGE := localhost/spare-change-dev:latest
 DEV_RUN := $(CONTAINER) run --rm --network=none $(DEV_IMAGE)
+BROKER := broker
 EXEC := $(COMPOSE) exec -T $(SVC)
-SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh
+BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
+SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
+	scripts/agent-create.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
 
 .DEFAULT_GOAL := help
 .PHONY: help setup host-dir build up down restart logs status tick config shell \
-	dev-image test lint fmt shellcheck agent seed attach triage-report
+	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post \
+	broker-logs seed attach triage-report
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -25,7 +29,7 @@ host-dir: ## Create the host usage dir that compose mounts read-only
 build: ## Build the image
 	$(COMPOSE) build
 
-up: host-dir ## Start the dispatcher container in the background
+up: host-dir ## Start the broker and dispatcher containers in the background
 	$(COMPOSE) up -d
 
 down: ## Stop the container and take it down (the volume is kept)
@@ -35,6 +39,9 @@ restart: down up ## Recreate the container (after editing .env or config.toml)
 
 logs: ## Follow the dispatcher logs
 	$(COMPOSE) logs -f --tail=100 $(SVC)
+
+broker-logs: ## Follow the broker logs (one line per gh decision)
+	$(COMPOSE) logs -f --tail=100 $(BROKER)
 
 status: ## Show config, usage, decision with reasons, agent state, triage progress
 	$(EXEC) spare-change status
@@ -67,8 +74,23 @@ shellcheck: ## Run shellcheck on the shell scripts (piped on stdin, no mounts)
 	@for f in $(SHELL_SCRIPTS); do echo "shellcheck $$f"; \
 		$(CONTAINER) run --rm -i --network=none docker.io/koalaman/shellcheck:stable -s bash - < $$f || exit 1; done
 
-agent: ## Create the mngr agent in the container (needs credentials in .env)
-	$(EXEC) spare-change agent create
+agent: ## Register the dispatcher's agent with the broker and create it
+	COMPOSE="$(COMPOSE)" scripts/agent-create.sh
+
+agent-held: ## Held one-issue agent: make agent-held NAME=sc-x ISSUE=owner/repo#N
+	@test -n "$(NAME)" && test -n "$(ISSUE)" || { echo "usage: make agent-held NAME=... ISSUE=owner/repo#N"; exit 2; }
+	COMPOSE="$(COMPOSE)" scripts/agent-create.sh --name "$(NAME)" --one-issue "$(ISSUE)" --hold
+
+agent-revoke: ## Revoke an agent's broker capability: make agent-revoke NAME=sc-x
+	@test -n "$(NAME)" || { echo "usage: make agent-revoke NAME=..."; exit 2; }
+	$(BROKER_EXEC) spare-change broker revoke "$(NAME)"
+
+broker-list: ## List the identities registered with the broker (no capabilities)
+	$(BROKER_EXEC) spare-change broker list
+
+post: ## Owner: post a held draft: make post REPO=owner/repo ISSUE=N (runs in the broker)
+	@test -n "$(REPO)" && test -n "$(ISSUE)" || { echo "usage: make post REPO=owner/repo ISSUE=N"; exit 2; }
+	$(BROKER_EXEC) spare-change task post --repo "$(REPO)" --issue "$(ISSUE)"
 
 seed: ## Send one short prompt so mngr usage has data
 	$(EXEC) spare-change agent seed

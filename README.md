@@ -29,7 +29,8 @@ below and `skills/spare-change-triage/SKILL.md`).
 4. Review `config.toml` (walkthrough below). `make config` validates it inside
    the container.
 5. `make up` starts the dispatcher, in dry run by default.
-6. `make agent` creates the mngr agent (it does not attach). The agent is told
+6. `make agent` registers the agent with the GitHub broker and creates the
+   mngr agent (it does not attach). The agent is told
    to follow the `spare-change-triage` skill. `make seed` sends one short
    prompt so `mngr usage` has data.
 7. `make logs` follows the dispatcher, `make status` shows everything at once,
@@ -96,9 +97,9 @@ for that mode.
 
 | Mode | Allows | Fine-grained token permissions |
 | --- | --- | --- |
-| `triage` | Reads only: `gh issue list/view`, `pr list/view`, `repo view/clone`, `label list`, `auth status`, `gh api` GET; git reads, plus clone, fetch, pull, checkout and branch inside `~/workspace`. Reports stay local. | Contents: read, Issues: read, Metadata: read, Pull requests: read |
+| `triage` | Reads only: `gh issue list/view`, `pr list/view`, `repo view/clone`, `label list`, `auth status`, `gh api` GET to api.github.com. git: anything local, and clones and fetches over plain https (no credentials). Reports stay local. | Contents: read, Issues: read, Metadata: read, Pull requests: read |
 | `comment` | On that repo's issues only: `gh issue comment` (no `--edit-last`); editing the agent's own marked triage comment through `gh api -X PATCH .../issues/comments/ID`; `gh issue edit` with `--add-label`, `--remove-label`, `--title`, `--body`; `gh issue close` with a comment and `--reason "not planned"` or `--duplicate-of N` (same repo); `gh label create` without `--force`. Never on PRs, never the opt-in label. | Issues: read and write (plus the triage permissions) |
-| `draft-pr` | Also: push agent branches (not the default branch, no force, no deletes, no tags); `gh pr create --draft` within `max_open_draft_prs` and `max_new_prs_per_day`; `gh pr edit` and `gh pr comment` on the agent's own draft PRs only. | Contents: read and write, Pull requests: read and write (plus the comment permissions) |
+| `draft-pr` | Also: push agent branches (not supported yet: `git push` is always denied until pushes go through the broker, see `docs/ROADMAP.md`); `gh pr create --draft` within `max_open_draft_prs` and `max_new_prs_per_day`; `gh pr edit` and `gh pr comment` on the agent's own draft PRs only. | Contents: read and write, Pull requests: read and write (plus the comment permissions) |
 
 Never allowed in any mode: non-draft PRs, `gh pr ready`, `gh pr merge`
 (including `--auto`), enabling auto-merge, pushing to the default branch,
@@ -119,11 +120,12 @@ certain duplicates and issues the owner already marked as not planned.
 The token caveat, plainly: a fine-grained token has the same permissions on
 every repo it covers. One token for all four repos with Issues read and
 write can write issues in Super-Spaceguy-Shooter too, and a token covering
-other repos of the owner can write there. The per-repo mode limit comes only
-from the guard, and the guard can be bypassed by calling `/usr/bin/gh` or
-`/usr/bin/git` directly. The owner accepts this for their own repos. For a
-hard per-repo limit, use one token per permission level and restrict each
-to the repos at that level; this is not set up.
+other repos of the owner can write there. The per-repo mode limit comes from
+the guard policy, which the broker applies before it runs gh with the token
+(see "GitHub broker"); the agent never holds the token, so calling
+`/usr/bin/gh` directly gets it nothing beyond unauthenticated public reads.
+For a limit enforced by GitHub itself, use one token per permission level
+and restrict each to the repos at that level; this is not set up.
 
 The permission names above follow GitHub's fine-grained token settings.
 That creating and applying labels needs Issues write (and no separate
@@ -351,18 +353,22 @@ For a supervised run, create a separate agent for one issue with every
 GitHub write held:
 
 ```
-podman compose exec -T spare-change spare-change agent create \
-    --name sc-first --one-issue theraccoonbear/exprforge#6 --hold
+make agent-held NAME=sc-first ISSUE=theraccoonbear/exprforge#6
 ```
+
+This runs `scripts/agent-create.sh --name sc-first --one-issue ... --hold`,
+which registers the agent with the broker (hold and the one-issue target are
+stored there, see "GitHub broker") and then creates it.
 
 - `--one-issue OWNER/REPO#N` sets `SPARE_CHANGE_ONE_ISSUE` in the agent:
   `task next` returns only that issue (replacing any other current task),
   and nothing once it is done or held. The agent is told to reply that it is
   finished and wait after `task done`.
-- `--hold` sets `SPARE_CHANGE_HOLD_WRITES=1` in the agent. The guard denies
-  every GitHub write (gh write commands, non-GET `gh api`, `git push`) with
-  a message saying writes are held for owner review, before any other
-  check. `task next` prints `may_comment: false` and `draft_comment: true`
+- `--hold` registers the agent as held with the broker, which denies every
+  GitHub write (gh write commands, non-GET `gh api`) with a message saying
+  writes are held for owner review, before any other check. The agent also
+  gets `SPARE_CHANGE_HOLD_WRITES=1`, which only shapes `task next` and
+  `task done`; the broker never reads it. `task next` prints `may_comment: false` and `draft_comment: true`
   (for repos whose mode allows comments), so the agent still writes the
   comment draft to `comment_path` but posts nothing. `task done` refuses
   write flags, needs the draft, takes `--suggested-labels a,b` and records
@@ -373,12 +379,12 @@ podman compose exec -T spare-change spare-change agent create \
 After reviewing the report and the draft, the owner posts it:
 
 ```
-podman compose exec -T spare-change spare-change task post \
-    --repo theraccoonbear/exprforge --issue 6
+make post REPO=theraccoonbear/exprforge ISSUE=6
 ```
 
-`task post` refuses to run with `SPARE_CHANGE_HOLD_WRITES` set, and sends
-every gh call through the guard, so the normal comment-mode rules apply. It
+That runs `spare-change task post` inside the broker container (the owner
+path; it refuses to run anywhere else). It checks every gh call against the
+guard, so the normal comment-mode rules apply, and runs gh directly there. It
 updates the earlier marked triage comment by the token user, or posts a new
 one, from `comment_path`; adds the suggested labels that already exist in
 the repo (never the opt-in label, and it never creates labels); records the
@@ -395,7 +401,9 @@ heartbeat), `dispatcher.started`, `dispatcher.stopped`, `agent.created`,
 (with the report path, status `done` or `held`, and whether a comment was
 posted), `task.posted` (the owner posted a held draft), `issue.commented`
 (comment URL, created or updated), `issue.labeled`, `issue.closed`,
-`guard.denied` and `error`. Anything that looks like
+`guard.denied` (local git guard and the owner path), `broker.allowed` and
+`broker.denied` (every gh decision in the broker, with the agent name),
+`broker.registered`, `broker.revoked`, `token.expiring` and `error`. Anything that looks like
 a token is redacted before writing. The file rotates at 5 MB, keeping three
 old copies. `spare-change event emit TYPE --data JSON` appends an event.
 
@@ -407,26 +415,85 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make status` | `spare-change status`: config (secrets shown only as set/unset), usage, decision with reasons, agent state, triage progress |
 | `make tick` | `spare-change dispatch --once`, one tick now |
 | `make config` | `spare-change config`, validate and print the config |
-| `make agent`, `seed`, `attach` | `spare-change agent create`, `seed`, `attach` |
-| (none) | `spare-change agent create --name NAME --one-issue OWNER/REPO#N --hold [--model M]`: a held one-issue run (see "Held runs") |
-| (none) | `spare-change task post --repo R --issue N`: the owner posts a held draft and its existing suggested labels |
+| `make agent` | `scripts/agent-create.sh`: register the dispatcher's agent with the broker, then `spare-change agent create` |
+| `make agent-held NAME=N ISSUE=OWNER/REPO#N` | a held one-issue run (see "Held runs"); `scripts/agent-create.sh` also takes `--model M` |
+| `make agent-revoke NAME=N`, `make broker-list` | revoke an agent's capability; list registered identities (never the capabilities) |
+| `make post REPO=R ISSUE=N` | `spare-change task post` in the broker container: the owner posts a held draft and its existing suggested labels |
+| `make broker-logs` | follow the broker's log (one line per gh decision) |
+| `make seed`, `attach` | `spare-change agent seed`, `attach` |
 | `make triage-report` | `spare-change task reports` |
-| `make shell` | a login shell in the container (guard wrappers on PATH) |
-| (none) | `spare-change guard --check [--offline] gh\|git ARGS`: print the guard's verdict for a call without running it; `--offline` skips the checks that call GitHub and lists them |
+| `make shell` | a login shell in the dispatcher container (wrappers on PATH; no GitHub token) |
+| (none) | `spare-change guard --check [--offline] gh\|git ARGS`: print the guard's verdict for a call without running it (evaluated locally as an unheld agent; the broker is authoritative); `--offline` skips the checks that call GitHub and lists them |
+| (none) | `spare-change broker whoami` / `info`: the identity of this process's capability, and the GitHub token's expiry |
 | `make test`, `lint`, `fmt` | pytest, ruff check plus ruff format --check, ruff format plus autofix |
 | `make shellcheck` | shellcheck on the shell scripts, including the host recorder |
 
 The container runs `tini -- spare-change dispatch`, which loops and exits
 promptly on SIGTERM.
 
+## GitHub broker
+
+The GitHub token exists in one place: the `broker` compose service. It runs
+`spare-change broker serve` on a unix socket in the `broker-sock` volume,
+which is mounted into both services. The `spare-change` service (dispatcher
+and agents) has no GitHub token.
+
+- The agent's `gh` (`/opt/spare-change/bin/gh`) is a thin client,
+  `spare-change gh ARGS`. It sends the argv, its capability, the git remotes
+  of the working directory (for repo resolution), `GH_REPO` if set, and the
+  contents of any file the call names (`--body-file`/`-F FILE`, `gh api -F
+  key=@FILE`, `--input FILE`, `-` for stdin), with size limits. It prints the
+  stdout, stderr and exit code that come back.
+- The broker evaluates the guard policy (modes, per-repo rules, the never
+  list, hold, one-issue target) and only then runs the real gh with the
+  token, in a minimal environment with its own gh config dir. File arguments
+  are rewritten to private temp copies of what the client sent, so gh never
+  reads a path the agent chose. `gh repo clone` is not sent: the client runs
+  it as a plain https `git clone` through the local git guard.
+- Identity: each agent gets a random capability. The owner creates it inside
+  the broker container (`spare-change broker register`, run by
+  `scripts/agent-create.sh`), together with the agent's name, hold flag and
+  one-issue target. The broker stores only the capability's sha256 and looks
+  the policy up by it; what the client says about hold or mode is never
+  trusted, and requests with an unknown capability are denied. The agent
+  receives its capability by env (`SPARE_CHANGE_CAPABILITY`, passed to mngr
+  by name). `agent create` asks the broker (`whoami`) and refuses if the
+  capability's policy does not match the requested agent.
+- The dispatcher's own gh reads (`task next` when it runs outside an agent,
+  `status`) use a read-only capability that the broker writes to
+  `/run/spare-change/dispatcher.cap` at start. Every write is denied for it.
+- Owner actions (`task post`) run inside the broker container
+  (`make post ...`) and call gh directly there; they never use the socket.
+- Protocol: JSON lines, one request and one response per connection.
+  Requests are limited to 2 MiB (each file 512 KiB, all files 1 MiB, argv
+  64 KiB), responses to 8 MiB (stdout is truncated to fit). Unknown request
+  fields are rejected. See `src/spare_change/protocol.py`.
+- Logging: every decision is an event, `broker.allowed` or `broker.denied`,
+  with the agent name, the command (for example `gh issue view`), the repo
+  and the reason, plus one line in the broker's container log. Bodies,
+  argument values and tokens are never logged; output is redacted for
+  token shapes and the token's value.
+- git: the agent has no Git credentials. Clones and fetches of the public
+  repos use plain https with no credential helper. The local git guard
+  (`spare-change guard git`) denies only network writes (`git push`, which
+  is not supported yet, `send-email`, `http-push`, `daemon`) and operations
+  that execute configuration (`git config` writes, `--upload-pack`,
+  `--receive-pack`, `--exec`, `clone --template`, `-c` keys that can run
+  commands).
+- Limit: capabilities separate agents by policy, not by operating-system
+  isolation. All agents run as the same user in one container, so an agent
+  that reads another agent's mngr env file or process environment can use
+  that agent's capability. Keep only the agents you mean to run registered
+  (`make agent-revoke`), and do not run a held agent next to an unheld one if
+  that matters.
+
 ## Safety model
 
-- The guard: `/opt/spare-change/bin/gh` and `git` are wrappers that run
-  `spare-change guard gh|git ...`, which checks the call and then runs
-  `/usr/bin/gh` or `/usr/bin/git`. Denials print a clear message and log a
-  `guard.denied` event. The rules are data in `src/spare_change/guard.py`
-  (`GH_READ`, `GH_WRITES`, `GH_NEVER`, `API_WRITES`, `API_NEVER`, git
-  tables) and follow the "Modes" table.
+- The broker (above) is the GitHub boundary: the agent never holds the
+  GitHub token, and every gh call is checked broker-side with the policy
+  registered for the agent. The rules are data in
+  `src/spare_change/guard.py` (`GH_READ`, `GH_WRITES`, `GH_NEVER`,
+  `API_WRITES`, `API_NEVER`, git tables) and follow the "Modes" table.
 - Per-repo enforcement: reads are allowed for any repo. Every write is
   resolved to one target repo, in this order: an issue or PR URL argument,
   `-R/--repo`, `GH_REPO`, then the GitHub remote of the working directory
@@ -437,26 +504,22 @@ promptly on SIGTERM.
   when fields are given) and the `repos/OWNER/REPO/...` path decide, with
   `{owner}/{repo}` placeholders resolved like the working directory; any
   non-GET call must match an allowed endpoint (comment on an issue, edit the
-  agent's own marked triage comment).
+  agent's own marked triage comment). Any `gh api` call to a host other
+  than api.github.com is denied.
 - Write commands have a flag allow list, so an unknown flag is denied, and
   extra checks: the target is an issue and not a PR (one read-only
   `gh api` call), the opt-in label is never added, removed or created,
   closing needs a comment and reason "not planned", and only a comment that
   already carries the marker and was written by the token user may be
-  edited, keeping the marker.
+  edited, keeping the marker. `gh auth token` and `gh auth status
+  --show-token` are denied.
 - The wrappers are first on PATH for login and interactive shells and for the
   agent (set with `--env PATH=...` at create). The dispatcher process itself
-  does not use them, because mngr needs plain git.
-- The guard can be bypassed by calling the real binary by absolute path
-  (`/usr/bin/gh`, `/usr/bin/git`). It is a guard rail, not a sandbox. The
-  token's permissions are the hard limit, and they apply equally to every
-  repo the token covers (see "Modes").
-- The wrappers are first on PATH for login and interactive shells and for the
-  agent (set with `--env PATH=...` at create). The dispatcher process itself
-  does not use them, because mngr needs plain git.
-- Tokens live in `.env` (git-ignored) and the container environment. They are
-  passed to mngr by name only (`--pass-env`), never logged, and redacted from
-  events and error messages.
+  does not use them, because mngr needs plain git. Calling `/usr/bin/gh`
+  directly bypasses the broker but has no token.
+- Tokens are never logged, and are redacted from events and error messages.
+  The Claude token is passed to mngr by name only (`--pass-env`); see
+  "Secrets" for where it is stored and who can read it.
 - `dry_run` defaults to true. The config and skill are mounted read-only.
 
 ## Limits
@@ -474,8 +537,9 @@ promptly on SIGTERM.
   written its file, there is no reading and every tick logs
   `decision=NODATA`. Use `make agent` and `make seed`, or use Claude Code on
   the host.
-- The guard is bypassable (see above); the token's permissions are the real
-  limit, and they are the same for every repo the token covers.
+- The broker enforces the policy per agent, but agents share one user and
+  container (see "GitHub broker", Limit). The token's own permissions are
+  the same for every repo it covers.
 - Comment mode has not been tried live: the guard rules are tested with fake
   gh and git answers only, and the skill's comment flow has not run against
   GitHub.
@@ -505,9 +569,14 @@ For readers who know pip but not uv:
 
 - `src/spare_change/`: the package. `cli.py` (entry point), `config.py`,
   `usage.py`, `decide.py`, `dispatcher.py`, `mngr.py`, `events.py`,
-  `guard.py`, `tasks.py`, `post.py`, `status.py`, `agent.py`, `paths.py`.
+  `guard.py` (policy), `broker.py` (socket server, capabilities, token
+  expiry), `client.py` (agent-side gh client), `protocol.py`, `ghexec.py`
+  (where gh runs), `tokens.py` (secret files), `tasks.py`, `post.py`,
+  `status.py`, `agent.py`, `paths.py`.
 - `tests/`: pytest suite and JSON fixtures.
-- `guard/`: the gh/git wrapper scripts and the PATH snippet for shells.
+- `guard/`: the gh (broker client) and git (local guard) wrapper scripts and
+  the PATH snippet for shells.
+- `scripts/`: owner-side helper scripts called by the Makefile.
 - `host/`: scripts that run on the host, not in the container
   (`statusline-recorder.sh`).
 - `skills/spare-change-triage/SKILL.md`: the agent's instructions.

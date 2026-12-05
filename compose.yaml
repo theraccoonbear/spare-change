@@ -1,3 +1,8 @@
+# Two services from one image:
+#   spare-change  the dispatcher and the mngr-managed Claude Code agents. No
+#                 GitHub token: gh calls go to the broker over its socket.
+#   broker        the only place the GitHub token exists. Serves the socket in
+#                 the broker-sock volume and runs the owner's `task post`.
 services:
   spare-change:
     build:
@@ -10,10 +15,36 @@ services:
     restart: unless-stopped
     volumes:
       - agent-home:/home/agent
+      - broker-sock:/run/spare-change
       - ./config.toml:/etc/spare-change/config.toml:ro,z
       - ./skills/spare-change-triage:/home/agent/.claude/skills/spare-change-triage:ro,z
       # Quota recorded by host/statusline-recorder.sh. `make up` creates the dir.
       - ${HOME}/.local/state/spare-change/host-usage:/var/lib/spare-change/host-usage:ro,z
 
+  broker:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/spare-change:latest
+    entrypoint: ["tini", "--", "spare-change", "broker", "serve"]
+    env_file: .env
+    environment:
+      SPARE_CHANGE_CONFIG: /etc/spare-change/config.toml
+      SPARE_CHANGE_ROLE: broker
+      # gh config, registry and token state live here, not in agent-home, so
+      # nothing the agent writes is read as configuration by the broker.
+      HOME: /var/lib/spare-change/broker
+      GH_CONFIG_DIR: /var/lib/spare-change/broker/gh
+      # tasks.json, triage drafts and events.jsonl for the owner path.
+      SPARE_CHANGE_HOME: /home/agent/.spare-change
+    restart: unless-stopped
+    volumes:
+      - broker-state:/var/lib/spare-change/broker
+      - broker-sock:/run/spare-change
+      - agent-home:/home/agent
+      - ./config.toml:/etc/spare-change/config.toml:ro,z
+
 volumes:
   agent-home:
+  broker-sock:
+  broker-state:

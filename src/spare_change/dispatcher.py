@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from spare_change import events, paths
+from spare_change import events, paths, tokens
 from spare_change.config import Config, ConfigError, load_config
 from spare_change.decide import START, STOP, Decision, RunInfo, decide
 from spare_change.mngr import Mngr, MngrError
@@ -276,8 +276,7 @@ def log(level: str, msg: str, out: TextIO | None = None) -> None:
 
 
 def secret_state(name: str) -> str:
-    value = os.environ.get(name, "")
-    return f"set({len(value)} chars)" if value else "unset"
+    return tokens.source(name)
 
 
 def startup_summary(cfg: Config) -> None:
@@ -295,11 +294,10 @@ def startup_summary(cfg: Config) -> None:
         f" weekly_pace_margin={b.weekly_pace_margin:g} weekly_ceiling={b.weekly_ceiling:g}"
         f" max_run_minutes={b.max_run_minutes} max_data_age_minutes={b.max_data_age_minutes}",
     )
-    log(
-        "INFO",
-        f"config GH_TOKEN={secret_state('GH_TOKEN')}"
-        f" CLAUDE_CODE_OAUTH_TOKEN={secret_state('CLAUDE_CODE_OAUTH_TOKEN')}",
-    )
+    log("INFO", f"config CLAUDE_CODE_OAUTH_TOKEN={secret_state('CLAUDE_CODE_OAUTH_TOKEN')}")
+    for var in ("GH_TOKEN", "GH_TOKEN_FILE", "GITHUB_TOKEN"):
+        if os.environ.get(var):
+            log("WARN", f"{var} is set in this container; the GitHub token belongs in the broker")
     if os.environ.get("ANTHROPIC_API_KEY"):
         log("WARN", "ANTHROPIC_API_KEY is set; use the Max login token instead of an API key")
     if d.dry_run:

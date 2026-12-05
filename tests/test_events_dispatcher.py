@@ -242,8 +242,26 @@ def test_startup_summary_redacts(monkeypatch, capsys):
     dispatcher.startup_summary(parse_config({}))
     out = capsys.readouterr().out
     assert "sk-ant-oat" not in out
-    assert "CLAUDE_CODE_OAUTH_TOKEN=set(" in out
-    assert "GH_TOKEN=unset" in out
+    assert "CLAUDE_CODE_OAUTH_TOKEN=set(env, 24 chars)" in out
+    assert "GH_TOKEN" not in out
+
+
+def test_startup_summary_warns_about_gh_token_here(monkeypatch, capsys):
+    monkeypatch.setenv("GH_TOKEN", "ghp_" + "x" * 36)
+    dispatcher.startup_summary(parse_config({}))
+    out = capsys.readouterr().out
+    assert "GH_TOKEN is set in this container" in out and "ghp_" not in out
+
+
+def test_claude_token_from_file(monkeypatch, tmp_path, capsys):
+    from spare_change import tokens
+
+    f = tmp_path / "claude"
+    f.write_text("sk-ant-oat01-fromfile\n")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN_FILE", str(f))
+    assert tokens.read_secret("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat01-fromfile"
+    assert tokens.source("CLAUDE_CODE_OAUTH_TOKEN") == "set(file, 21 chars)"
+    assert capsys.readouterr().err == ""
 
 
 # --- status and agent ----------------------------------------------------------------
@@ -267,12 +285,14 @@ def test_agent_create_args_pass_tokens_by_name():
         "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x",
         "GH_TOKEN": "ghp_y",
         "SPARE_CHANGE_CONFIG": "/c",
+        "SPARE_CHANGE_CAPABILITY": "sccap_z",
     }
     args = agent.create_args(cfg, env)
     joined = " ".join(args)
     assert "sk-ant" not in joined
-    assert "ghp_" not in joined
-    for var in ("CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "SPARE_CHANGE_CONFIG"):
+    assert "ghp_" not in joined and "sccap_" not in joined
+    assert "--pass-env GH_TOKEN" not in joined
+    for var in ("CLAUDE_CODE_OAUTH_TOKEN", "SPARE_CHANGE_CONFIG", "SPARE_CHANGE_CAPABILITY"):
         assert f"--pass-env {var}" in joined
     assert args[-3:] == ["--", "--model", "sonnet"]
     assert "spare-change-triage" in args[args.index("--message") + 1]
@@ -283,10 +303,11 @@ def test_agent_create_args_pass_tokens_by_name():
 
 def test_wrappers_call_guard():
     root = Path(__file__).resolve().parent.parent
-    for tool in ("gh", "git"):
+    expected = {"gh": "spare-change gh ", "git": "spare-change guard git "}
+    for tool, call in expected.items():
         p = root / "guard" / tool
         assert p.stat().st_mode & stat.S_IXUSR
-        assert f"spare-change guard {tool}" in p.read_text()
+        assert call in p.read_text()
 
 
 def test_mngr_usage_passes_stale_after():

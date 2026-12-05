@@ -7,7 +7,19 @@ import json
 import sys
 from pathlib import Path
 
-from spare_change import __version__, agent, dispatcher, events, guard, post, status, tasks
+from spare_change import (
+    __version__,
+    agent,
+    broker,
+    client,
+    dispatcher,
+    events,
+    ghexec,
+    guard,
+    post,
+    status,
+    tasks,
+)
 from spare_change.config import ConfigError, load_config
 
 
@@ -95,6 +107,13 @@ def cmd_task(args) -> int:
                 print("one-issue run complete: reply that you are finished, then wait")
         return 0
     if args.task_cmd == "post":
+        if not ghexec.is_broker():
+            print(
+                "spare-change task post: this is the owner path and runs in the broker"
+                " container: make post REPO=OWNER/REPO ISSUE=N",
+                file=sys.stderr,
+            )
+            return 2
         try:
             res = post.post(cfg, args.repo, args.issue)
         except post.PostError as exc:
@@ -169,6 +188,74 @@ def cmd_agent(args) -> int:
     return 2
 
 
+def cmd_broker(args) -> int:
+    if args.broker_cmd == "serve":
+        return broker.serve(args.socket)
+    if args.broker_cmd in ("whoami", "info"):
+        try:
+            data = client.call(args.broker_cmd)
+        except client.ClientError as exc:
+            print(f"spare-change broker {args.broker_cmd}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(data, indent=2, sort_keys=True))
+        return 0
+    if not ghexec.is_broker():
+        print(
+            f"spare-change broker {args.broker_cmd}: owner command; run it in the broker"
+            " container (podman compose exec broker ...)",
+            file=sys.stderr,
+        )
+        return 2
+    reg = broker.Registry()
+    if args.broker_cmd == "register":
+        cfg = _load()
+        if cfg is None:
+            return 2
+        one_issue = None
+        if args.one_issue:
+            try:
+                repo_name, number = tasks.parse_issue_ref(args.one_issue)
+            except tasks.TaskError as exc:
+                print(f"spare-change broker register: {exc}", file=sys.stderr)
+                return 2
+            repo = cfg.repo(repo_name)
+            if repo is None:
+                print(f"spare-change broker register: {repo_name} is not in the config",
+                      file=sys.stderr)  # fmt: skip
+                return 2
+            one_issue = f"{repo.name}#{number}"
+        name = args.name or cfg.dispatcher.agent_name
+        try:
+            cap = reg.register(name, role="agent", hold=args.hold, one_issue=one_issue)
+        except broker.BrokerError as exc:
+            print(f"spare-change broker register: {exc}", file=sys.stderr)
+            return 2
+        events.emit(
+            "broker.registered",
+            {"agent": name, "hold": args.hold, "one_issue": one_issue},
+            source="owner",
+        )
+        # The capability goes to stdout only, for scripts/agent-create.sh.
+        print(cap)
+        return 0
+    if args.broker_cmd == "revoke":
+        found = reg.revoke(args.name)
+        if found:
+            events.emit("broker.revoked", {"agent": args.name}, source="owner")
+        print(f"{'revoked' if found else 'not registered'}: {args.name}")
+        return 0
+    if args.broker_cmd == "list":
+        for row in reg.entries():
+            print(json.dumps(row, sort_keys=True))
+        return 0
+    if args.broker_cmd == "check-token":
+        info = broker.check_expiry()
+        exp = (info.get("expires") or "")[:10] or "unknown"
+        print(f"expires: {exp}  days_left: {info.get('days_left')}  error: {info.get('error')}")
+        return 0 if not info.get("error") else 1
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="spare-change", description=__doc__)
     p.add_argument("--version", action="version", version=f"spare-change {__version__}")
@@ -230,6 +317,22 @@ def build_parser() -> argparse.ArgumentParser:
     asub.add_parser("attach", help="attach to the agent's tmux session")
     a.set_defaults(func=cmd_agent)
 
+    b = sub.add_parser("broker", help="GitHub broker: serve, and owner commands")
+    bsub = b.add_subparsers(dest="broker_cmd", required=True)
+    bs = bsub.add_parser("serve", help="serve the broker socket (broker container)")
+    bs.add_argument("--socket", help="socket path (default /run/spare-change/broker.sock)")
+    br = bsub.add_parser("register", help="owner: register an agent; prints its capability")
+    br.add_argument("--name", help="agent name (default: dispatcher.agent_name)")
+    br.add_argument("--hold", action="store_true", help="hold every GitHub write")
+    br.add_argument("--one-issue", metavar="OWNER/REPO#N", help="writes only to this issue")
+    bv = bsub.add_parser("revoke", help="owner: revoke an agent's capability")
+    bv.add_argument("name")
+    bsub.add_parser("list", help="owner: list registered identities (no capabilities)")
+    bsub.add_parser("check-token", help="owner: read the GitHub token's expiry now")
+    bsub.add_parser("whoami", help="the identity of this process's capability")
+    bsub.add_parser("info", help="identity plus the GitHub token's expiry")
+    b.set_defaults(func=cmd_broker)
+
     g = sub.add_parser(
         "guard",
         help="check a gh or git call, then exec the real binary;"
@@ -243,6 +346,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    # The agent's gh wrapper: send the call to the broker, flags untouched.
+    if argv and argv[0] == "gh":
+        return client.main(argv[1:])
     # Guard calls bypass argparse so that gh/git flags pass through untouched.
     if len(argv) >= 2 and argv[0] == "guard" and argv[1] in guard.REAL:
         return guard.run_guard(argv[1], argv[2:])

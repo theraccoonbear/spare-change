@@ -1,13 +1,22 @@
-"""Agent lifecycle helpers: create, seed and attach. Tokens are passed to mngr
-by variable name only (--pass-env), never by value."""
+"""Agent lifecycle helpers: create, seed and attach.
+
+The Claude token is passed to mngr by variable name only (--pass-env), never
+by value; mngr stores it in the agent's env file, which is made mode 0600.
+The agent gets no GitHub token: its gh wrapper talks to the broker with the
+capability registered for it (SPARE_CHANGE_CAPABILITY, also by name). The
+capability is created by the owner in the broker container
+(scripts/agent-create.sh); create checks with the broker that its policy
+(name, hold, one-issue target) matches the requested agent.
+"""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+from pathlib import Path
 
-from spare_change import events, paths, tasks
+from spare_change import client, events, paths, protocol, tasks, tokens
 from spare_change.config import Config, config_path
 from spare_change.guard import HOLD_ENV, REAL
 from spare_change.mngr import Mngr
@@ -89,7 +98,7 @@ def create_args(
     one-issue settings are not secret and go by value (--env)."""
     args = [name or cfg.dispatcher.agent_name, "--type", "claude", "--transfer", "none"]
     args += ["--no-ensure-clean", "--no-connect", "--yes"]
-    for var in ("CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "SPARE_CHANGE_CONFIG"):
+    for var in (tokens.CLAUDE_TOKEN, "SPARE_CHANGE_CONFIG", protocol.CAP_ENV):
         if env.get(var):
             args += ["--pass-env", var]
     args += ["--env", f"PATH={AGENT_PATH}"]
@@ -124,17 +133,33 @@ def create(
             print(f"spare-change agent create: {repo_name} is not in the config", file=sys.stderr)
             return 2
         one_issue = f"{repo.name}#{number}"
-    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
-        print("CLAUDE_CODE_OAUTH_TOKEN is unset; set it in .env first", file=sys.stderr)
+    claude = tokens.read_secret(tokens.CLAUDE_TOKEN)
+    if not claude:
+        print(
+            "CLAUDE_CODE_OAUTH_TOKEN is unset (no secret file and no env var); see README, Setup",
+            file=sys.stderr,
+        )
         return 2
-    if not os.environ.get("GH_TOKEN"):
-        print("warning: GH_TOKEN is unset; the agent cannot read GitHub issues", file=sys.stderr)
+    try:
+        ident = verify_capability(cfg, name, one_issue, hold)
+    except client.ClientError as exc:
+        print(f"spare-change agent create: {exc}", file=sys.stderr)
+        return 2
+    agent_name = ident["name"]
+    # The agent gets the Claude token and its capability, never a GitHub token.
+    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"):
+        os.environ.pop(var, None)
+    os.environ[tokens.CLAUDE_TOKEN] = claude
     os.environ.setdefault("SPARE_CHANGE_CONFIG", str(config_path()))
     mngr = mngr or Mngr()
     ws = ensure_workspace()
-    agent_name = name or cfg.dispatcher.agent_name
     args = create_args(cfg, dict(os.environ), agent_name, one_issue, hold, model)
-    proc = mngr.create(args, cwd=ws)
+    old_umask = os.umask(0o077)
+    try:
+        proc = mngr.create(args, cwd=ws)
+    finally:
+        os.umask(old_umask)
+        protect_env_files()
     sys.stdout.write(events.redact(proc.stdout or ""))
     sys.stderr.write(events.redact(proc.stderr or ""))
     if proc.returncode == 0:
@@ -153,6 +178,47 @@ def create(
             "error", {"where": "agent.create", "message": f"exit {proc.returncode}"}, source="cli"
         )
     return proc.returncode
+
+
+def verify_capability(cfg: Config, name: str | None, one_issue: str | None, hold: bool) -> dict:
+    """Ask the broker who SPARE_CHANGE_CAPABILITY belongs to; it must match
+    the agent being created. Returns the identity."""
+    cap = os.environ.get(protocol.CAP_ENV, "").strip()
+    if not cap:
+        raise client.ClientError(
+            f"{protocol.CAP_ENV} is unset. Agents are registered with the broker by the owner:"
+            " use `make agent` or scripts/agent-create.sh"
+        )
+    ident = client.call("whoami", cap)
+    want_name = name or ident.get("name") or cfg.dispatcher.agent_name
+    problems = []
+    if ident.get("role") != "agent":
+        problems.append(f"role is {ident.get('role')}, not agent")
+    if ident.get("name") != want_name:
+        problems.append(f"registered name is {ident.get('name')}, not {want_name}")
+    if bool(ident.get("hold")) != bool(hold):
+        problems.append(f"registered hold={ident.get('hold')}, requested hold={hold}")
+    if (ident.get("one_issue") or None) != (one_issue or None):
+        problems.append(
+            f"registered one_issue={ident.get('one_issue')}, requested {one_issue or None}"
+        )
+    if problems:
+        raise client.ClientError("capability does not match: " + "; ".join(problems))
+    return ident
+
+
+def protect_env_files(home: Path | None = None) -> list[Path]:
+    """chmod 0600 the mngr env files (they hold the Claude token)."""
+    root = Path(os.environ.get("MNGR_HOST_DIR") or (home or paths.home()) / ".mngr")
+    changed = []
+    for path in [root / "env", *root.glob("agents/*/env")]:
+        try:
+            if path.is_file():
+                path.chmod(0o600)
+                changed.append(path)
+        except OSError:
+            pass
+    return changed
 
 
 def seed(cfg: Config, mngr: Mngr | None = None) -> int:
