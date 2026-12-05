@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="Spare Change logo" width="300"></p>
+<p align="center"><img src="assets/logo-600.png" alt="Spare Change logo" width="300"></p>
 
 # Spare Change
 
