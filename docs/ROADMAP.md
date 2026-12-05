@@ -121,3 +121,16 @@ read-only mounts or volume reads in one direction.
   after stop and start too. Verify both live once the agent is created, and
   decide how to change the model of an existing agent (probably destroy and
   recreate).
+
+## Second harness
+
+- The quota source and agent runner interfaces exist (README, "Harness
+  interfaces"); only claude-code is implemented.
+- The cheapest second harness to try is Codex through mngr: `MngrRunner` with
+  a different `[agent] type` and `args`, `templates/AGENTS.md` as its
+  instructions, and `NullQuota` (schedule-only mode) until its quota is
+  readable.
+- Gemini and Copilot: whether their quota or rate-limit state can be read at
+  all is unverified.
+- To do for any new harness: its own prompt messages (the current ones name
+  the Claude skill), and a config route to choose the quota sources.

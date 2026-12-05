@@ -172,6 +172,16 @@ class MethodConfig(_Strict):
     one_issue_at_a_time: bool = True
 
 
+class AgentConfig(_Strict):
+    """Which agent harness runs the work. Only claude-code exists. type is the
+    mngr agent type; args are the agent command's arguments, with {model}
+    replaced by method.model."""
+
+    harness: Literal["claude-code"] = "claude-code"
+    type: str = "claude"
+    args: list[str] = Field(default_factory=lambda: ["--model", "{model}"])
+
+
 class RepoConfig(_Strict):
     name: str
     label: str = "agent-ok"
@@ -209,6 +219,7 @@ class Config(_Strict):
     usage: UsageConfig = Field(default_factory=UsageConfig)
     autonomy: AutonomyConfig = Field(default_factory=AutonomyConfig)
     method: MethodConfig = Field(default_factory=MethodConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
     repos: list[RepoConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")

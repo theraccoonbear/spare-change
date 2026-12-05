@@ -7,6 +7,7 @@ import os
 import subprocess
 from collections.abc import Callable, Sequence
 
+from spare_change.errors import HarnessError
 from spare_change.events import redact
 
 USAGE_TIMEOUT = 120
@@ -14,7 +15,7 @@ LIST_TIMEOUT = 120
 ACTION_TIMEOUT = 300
 
 
-class MngrError(Exception):
+class MngrError(HarnessError):
     pass
 
 
@@ -81,6 +82,11 @@ class Mngr:
         proc = self._run(["stop", name], ACTION_TIMEOUT)
         if proc.returncode != 0:
             raise MngrError(f"mngr stop failed for {name}: {self._err(proc)}")
+
+    def destroy(self, name: str) -> None:
+        proc = self._run(["destroy", name], ACTION_TIMEOUT)
+        if proc.returncode != 0:
+            raise MngrError(f"mngr destroy failed for {name}: {self._err(proc)}")
 
     def message(self, name: str, text: str) -> subprocess.CompletedProcess:
         return self._run(["message", name, "--message", text], ACTION_TIMEOUT)

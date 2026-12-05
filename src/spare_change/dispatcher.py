@@ -12,15 +12,19 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 from spare_change import events, paths, templates, tokens
 from spare_change.config import Config, ConfigError, load_config
-from spare_change.decide import START, STOP, Decision, RunInfo, decide
-from spare_change.mngr import Mngr, MngrError
-from spare_change.usage import Reading, UsageError, merge, parse_usage, read_host
+from spare_change.decide import START, STOP, Decision, RunInfo, decide, decide_schedule_only
+from spare_change.errors import HarnessError
+from spare_change.mngr import Mngr
+from spare_change.quota import QuotaSource, default_sources, merge_readings, schedule_only
+from spare_change.runner import AgentRunner, build_runner
+from spare_change.usage import FIVE_HOUR_SECONDS
 
 RUNNING_STATES = ("RUNNING", "WAITING", "RUNNING_BACKGROUND")
 HEARTBEAT_SECONDS = 3600
@@ -92,9 +96,12 @@ class RunState:
     def stopped(self, now: float, decision: Decision, reading) -> None:
         self.data.update(started_at=None, probe=False, observed=False)
         if "run_time_cap" in decision.reasons:
-            five = reading.five_hour
-            until = five.resets_at if five.resets_at and five.resets_at > now else None
-            self.data["cap_until"] = until or now + five.window_seconds
+            if reading is None:  # schedule-only: one nominal 5-hour period
+                self.data["cap_until"] = now + FIVE_HOUR_SECONDS
+            else:
+                five = reading.five_hour
+                until = five.resets_at if five.resets_at and five.resets_at > now else None
+                self.data["cap_until"] = until or now + five.window_seconds
         self.save()
 
 
@@ -110,30 +117,6 @@ class DecisionLog:
             return False
         paths.write_json(self.path, {"key": key, "ts": wall})
         return True
-
-
-def host_reading(cfg: Config) -> Reading | None:
-    """The host status-line reading, or None. An unreadable or malformed file
-    is ignored and reported once as an error event (again only after the file
-    changes, or after it was fine in between)."""
-    path = cfg.usage.host_usage_file
-    reading, err = read_host(path)
-    state_path = paths.state_dir() / "host-usage.json"
-    reported = paths.read_json(state_path, {}).get("bad")
-    if err is None:
-        if reported is not None:
-            paths.write_json(state_path, {})
-        return reading
-    try:
-        st = Path(path).stat()
-        sig = f"{st.st_mtime_ns}:{st.st_size}:{err}"
-    except OSError:
-        sig = err
-    if sig != reported:
-        paths.write_json(state_path, {"bad": sig})
-        msg = events.redact(err.replace("\n", " "))
-        events.emit("error", {"where": "host_usage", "message": msg}, source="dispatcher")
-    return None
 
 
 @dataclass
@@ -184,30 +167,30 @@ def tick(
     now: float | None = None,
     out: TextIO | None = None,
     guard_critical=None,
+    sources: Sequence[QuotaSource] | None = None,
+    runner: AgentRunner | None = None,
 ) -> TickResult:
     """One dispatcher tick. Never raises for expected failures."""
     out = out or sys.stdout
-    mngr = mngr or Mngr()
     try:
         cfg = cfg or load_config()
     except ConfigError as exc:
         return _error(str(exc), out)
+    mngr = mngr or Mngr()
+    runner = runner or build_runner(cfg, mngr)
+    if sources is None:
+        sources = default_sources(cfg, mngr, usage_text)
     name = cfg.dispatcher.agent_name
     dry = cfg.dispatcher.dry_run
     dry_s = "true" if dry else "false"
 
     try:
-        text = (
-            usage_text
-            if usage_text is not None
-            else mngr.usage(cfg.budget.max_data_age_minutes * 60)
-        )
-        mngr_reading = parse_usage(text)
-    except (MngrError, UsageError) as exc:
+        reading = merge_readings([source.read() for source in sources])
+    except HarnessError as exc:
         return _error(str(exc), out)
-    reading = merge(mngr_reading, host_reading(cfg))
+    only_schedule = schedule_only(sources)
 
-    if reading is None:
+    if reading is None and not only_schedule:
         line = (
             f"timestamp={ts_now()} decision=NODATA state=n/a action=none dry_run={dry_s}"
             ' reasons=nodata reason="no claude usage data yet"'
@@ -217,18 +200,24 @@ def tick(
         return TickResult(True, line, "NODATA")
 
     if now is None:
-        now = reading.now if reading.now is not None else time.time()
+        now = reading.now if reading is not None and reading.now is not None else time.time()
 
     try:
-        state = agent_state or mngr.state(name)
-    except MngrError as exc:
+        state = agent_state or runner.state(name)
+    except HarnessError as exc:
         return _error(str(exc), out)
 
     run = RunState()
-    pre = decide(reading, cfg, now, run.info(state))
+
+    def decide_now() -> Decision:
+        if only_schedule:
+            return decide_schedule_only(cfg, now, run.info(state))
+        return decide(reading, cfg, now, run.info(state))
+
+    pre = decide_now()
     for etype, data in run.observe(state, now, bool(pre.metrics.get("fresh"))):
         events.emit(etype, data, source="dispatcher")
-    decision = decide(reading, cfg, now, run.info(state))
+    decision = decide_now()
     action = plan_action(decision.decision, state)
 
     if not dry and action != "none":
@@ -236,7 +225,7 @@ def tick(
             if guard_critical:
                 guard_critical(True)
             if action == "start":
-                mngr.start(name, RESUME_MESSAGE)
+                runner.start(name, RESUME_MESSAGE)
                 run.started(now, decision)
                 events.emit(
                     "agent.started",
@@ -244,14 +233,14 @@ def tick(
                     source="dispatcher",
                 )
             else:
-                mngr.stop(name)
+                runner.stop(name)
                 run.stopped(now, decision, reading)
                 events.emit(
                     "agent.stopped",
                     {"agent": name, "reasons": decision.reasons},
                     source="dispatcher",
                 )
-        except MngrError as exc:
+        except HarnessError as exc:
             return _error(str(exc), out)
         finally:
             if guard_critical:

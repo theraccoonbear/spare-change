@@ -36,6 +36,10 @@ Sources. The reading is the newer of two: mngr usage (refreshed while a mngr
 agent runs) and the host status-line recorder (refreshed while the owner uses
 Claude Code interactively on the host). See usage.merge.
 
+No quota source. With a harness whose quota cannot be read (only NullQuota
+sources) there is no reading; decide_schedule_only applies the schedule and
+max_run_minutes alone.
+
 Stale data. A reading is fresh when its age (now - updated_at) is at most
 max_data_age_minutes and mngr does not flag it is_stale. A stopped agent often
 sees stale data. Two facts make stale data usable:
@@ -183,6 +187,41 @@ def weekly_pace_line(elw: float, margin: float) -> float:
 
 def no_data() -> Decision:
     return Decision(NODATA, ["nodata"])
+
+
+def decide_schedule_only(cfg: Config, now: float, run: RunInfo | None = None) -> Decision:
+    """The decision for a harness with no readable quota (only NullQuota).
+
+    No usage rule applies. The agent runs inside schedule.open_window_hours
+    when that is set, else inside schedule.active_hours; with neither set
+    nothing is known to allow a run, so it never starts (KEEP, no_schedule).
+    active_hours, pause_until and max_run_minutes stop a run as usual, and
+    after a run_time_cap stop the agent stays down for one nominal 5-hour
+    period (RunInfo.cap_until).
+    """
+    run = run or RunInfo()
+    b = cfg.budget
+    s = cfg.schedule
+    run_age = None
+    if run.running and run.started_at is not None:
+        run_age = now - run.started_at
+    metrics = {"src": "none", "fresh": False}
+    stops: list[str] = []
+    if is_paused(cfg, now):
+        stops.append("paused")
+    if not in_active_hours(cfg, now):
+        stops.append("outside_active_hours")
+    if s.open_window_hours and not in_open_window_hours(cfg, now):
+        stops.append("outside_open_window_hours")
+    if run_age is not None and run_age > b.max_run_minutes * 60:
+        stops.append("run_time_cap")
+    if stops:
+        return Decision(STOP, [*stops, "schedule_only"], metrics)
+    if not (s.open_window_hours or s.active_hours):
+        return Decision(KEEP, ["no_schedule", "schedule_only"], metrics)
+    if run.cap_until is not None and now < run.cap_until:
+        return Decision(KEEP, ["run_time_cap", "schedule_only"], metrics)
+    return Decision(START, ["schedule_only"], metrics)
 
 
 def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo | None = None):
