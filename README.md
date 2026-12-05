@@ -76,6 +76,11 @@ technical stops it). Unknown keys are errors, so typos do not pass silently.
   `reset_margin_seconds` and `min_run_seconds` for stopping before a reset.
 - `[usage]`: `host_usage_file`, the host recorder's file inside the container
   (default `/var/lib/spare-change/host-usage/latest.json`); `""` disables it.
+- `[agent]`: `harness` (only `"claude-code"` exists), `type`, the mngr agent
+  type (default `"claude"`), and `args`, the agent command's arguments after
+  `--` (default `["--model", "{model}"]`, with `{model}` replaced by
+  `[method] model`). The defaults are the values used before this section
+  existed, so leaving it out changes nothing. See "Harness interfaces".
 - `[autonomy]`: `mode` is the global ceiling, `triage` < `comment` <
   `draft-pr`; `max_open_draft_prs` and `max_new_prs_per_day` apply in
   draft-pr mode.
@@ -316,6 +321,45 @@ timestamp=... decision=STOP state=MISSING action=none dry_run=true reasons=windo
 ```
 
 Failing ticks print a `decision=ERROR` line and the loop continues.
+
+## Harness interfaces
+
+The dispatcher talks to two small interfaces, so another agent harness can be
+added without touching the decision rules. Only the claude-code harness is
+implemented; behaviour is unchanged.
+
+- `QuotaSource` (`quota.py`): `read()` returns a normalized `usage.Reading`
+  (five-hour and seven-day windows with used percentage and `resets_at`,
+  `updated_at`, `is_stale`, overage, source name) or `None`.
+  `ClaudeMngrQuota` wraps `mngr usage`, `HostStatuslineQuota` wraps the host
+  recorder file, and `NullQuota` is for a harness with no readable quota.
+  `merge_readings` takes the list: the newest `updated_at` wins and the
+  earlier source wins ties.
+- `AgentRunner` (`runner.py`): `create`, `start` (with a resume message),
+  `stop`, `state` and `destroy`. `MngrRunner` drives the mngr CLI, with the
+  type and agent arguments from `[agent]`. `destroy` runs `mngr destroy NAME`;
+  that command line has not been checked against a real mngr, and nothing
+  calls it yet.
+- Prompts: Claude Code keeps using `skills/spare-change-triage/SKILL.md`.
+  `templates/AGENTS.md` carries the same instructions without the skill
+  wrapper, for a harness that reads a plain instructions file. The prompt
+  messages in `templates/*-message.md` name the skill; a different harness
+  needs its own messages.
+
+### Schedule-only mode
+
+When every quota source is a `NullQuota` there is no reading, and the
+dispatcher decides from the schedule alone (`decide.decide_schedule_only`).
+Nothing selects this mode in `config.toml` yet, since the only harness has a
+quota; it is reachable by passing sources to `dispatcher.tick`.
+
+- START when inside `open_window_hours` (when set), else inside
+  `active_hours`; with neither set the agent never starts (`no_schedule`).
+- STOP when `pause_until` is in effect, outside `active_hours`, outside
+  `open_window_hours` (when set), or after `max_run_minutes`
+  (`run_time_cap`). After a run-time stop the agent stays down for 5 hours.
+- All usage rules (windows, weekly pace, overage, stale data) are skipped.
+  Decision reasons carry `schedule_only` and the log line shows `src=none`.
 
 ## Host quota recorder
 
@@ -734,6 +778,8 @@ For readers who know pip but not uv:
   Markdown with `{placeholder}` slots, loaded by `templates.py` (a missing
   file or an unknown placeholder is an error). The image keeps them in
   `/opt/spare-change/templates`.
+- `quota.py`, `runner.py`, `errors.py`: the quota source and agent runner
+  interfaces and their claude-code implementations.
 - `tests/`: pytest suite and JSON fixtures.
 - `guard/`: the gh (broker client) and git (local guard) wrapper scripts and
   the PATH snippet for shells.

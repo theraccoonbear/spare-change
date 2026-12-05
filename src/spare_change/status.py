@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from typing import TextIO
 
 from spare_change import client, events, paths, tasks
 from spare_change.config import Config, config_path
-from spare_change.decide import decide
+from spare_change.decide import decide, decide_schedule_only
 from spare_change.dispatcher import RunState, plan_action, secret_state
+from spare_change.errors import HarnessError
 from spare_change.mngr import Mngr, MngrError
+from spare_change.quota import QuotaSource, schedule_only
+from spare_change.runner import AgentRunner, build_runner
 from spare_change.usage import UsageError, merge, parse_usage, read_host
 
 
@@ -39,9 +43,49 @@ def broker_lines(info_fn=None) -> list[str]:
     return lines
 
 
+def _usage_section(cfg: Config, w, mngr: Mngr, usage_text: str | None):
+    """Write the usage lines; returns the merged reading (or None)."""
+    mngr_reading = None
+    try:
+        text = (
+            usage_text
+            if usage_text is not None
+            else mngr.usage(cfg.budget.max_data_age_minutes * 60)
+        )
+        mngr_reading = parse_usage(text)
+    except (MngrError, UsageError) as exc:
+        w(f"error: {exc}\n")
+    host_path = cfg.usage.host_usage_file
+    host, host_err = read_host(host_path)
+    reading = merge(mngr_reading, host)
+    w(f"mngr: updated_at={_ts(mngr_reading.updated_at) if mngr_reading else 'none'}\n")
+    if not host_path:
+        w("host: disabled\n")
+    elif host_err:
+        w(f"host: ignored ({host_err})\n")
+    else:
+        seen = f"updated_at={_ts(host.updated_at)}" if host else "no file yet"
+        w(f"host: {seen}  file={host_path}\n")
+    if reading is not None:
+        w(f"source: {reading.source}\n")
+        w(f"updated_at: {_ts(reading.updated_at)}  is_stale: {str(reading.is_stale).lower()}\n")
+        for label, win in (("5h", reading.five_hour), ("7d", reading.seven_day)):
+            w(
+                f"{label}: used={win.used:g}% resets_at={_ts(win.resets_at)}"
+                f" overage={str(win.overage).lower()}\n"
+            )
+    else:
+        w("no claude usage data\n")
+    return reading
+
+
 def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str | None = None,
-           agent_state: str | None = None, broker_info=None) -> int:  # fmt: skip
+           agent_state: str | None = None, broker_info=None,
+           sources: Sequence[QuotaSource] | None = None,
+           runner: AgentRunner | None = None) -> int:  # fmt: skip
     mngr = mngr or Mngr()
+    runner = runner or build_runner(cfg, mngr)
+    only_schedule = sources is not None and schedule_only(sources)
     w = out.write
     d, b, s, a = cfg.dispatcher, cfg.budget, cfg.schedule, cfg.autonomy
     w("== config\n")
@@ -74,44 +118,18 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
         w(line + "\n")
 
     w("\n== usage\n")
-    reading = mngr_reading = None
-    try:
-        text = (
-            usage_text
-            if usage_text is not None
-            else mngr.usage(cfg.budget.max_data_age_minutes * 60)
-        )
-        mngr_reading = parse_usage(text)
-    except (MngrError, UsageError) as exc:
-        w(f"error: {exc}\n")
-    host_path = cfg.usage.host_usage_file
-    host, host_err = read_host(host_path)
-    reading = merge(mngr_reading, host)
-    w(f"mngr: updated_at={_ts(mngr_reading.updated_at) if mngr_reading else 'none'}\n")
-    if not host_path:
-        w("host: disabled\n")
-    elif host_err:
-        w(f"host: ignored ({host_err})\n")
+    if only_schedule:
+        w("quota: none (schedule-only mode)\n")
+        reading = None
     else:
-        seen = f"updated_at={_ts(host.updated_at)}" if host else "no file yet"
-        w(f"host: {seen}  file={host_path}\n")
-    if reading is not None:
-        w(f"source: {reading.source}\n")
-        w(f"updated_at: {_ts(reading.updated_at)}  is_stale: {str(reading.is_stale).lower()}\n")
-        for label, win in (("5h", reading.five_hour), ("7d", reading.seven_day)):
-            w(
-                f"{label}: used={win.used:g}% resets_at={_ts(win.resets_at)}"
-                f" overage={str(win.overage).lower()}\n"
-            )
-    elif reading is None:
-        w("no claude usage data\n")
+        reading = _usage_section(cfg, w, mngr, usage_text)
 
     w("\n== agent\n")
     state = agent_state
     if state is None:
         try:
-            state = mngr.state(d.agent_name)
-        except MngrError as exc:
+            state = runner.state(d.agent_name)
+        except HarnessError as exc:
             w(f"error: {exc}\n")
             state = "UNKNOWN"
     run = RunState()
@@ -120,12 +138,15 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
 
     w("\n== decision\n")
     now = time.time()
-    dec = decide(reading, cfg, now, run.info(state))
+    if only_schedule:
+        dec = decide_schedule_only(cfg, now, run.info(state))
+    else:
+        dec = decide(reading, cfg, now, run.info(state))
     m = dec.metrics
     w(f"decision: {dec.decision}  action: {plan_action(dec.decision, state)}")
     w(f"  (dry_run={str(d.dry_run).lower()})\n")
     w(f"reasons: {', '.join(dec.reasons)}\n")
-    if m:
+    if m and "el5" in m:
         w(
             f"metrics: el5={m['el5']:g} u5={m['u5']:g} open={m['open']}s elw={m['elw']:g}"
             f" uw={m['uw']:g} age={m['age']}s fresh={str(m['fresh']).lower()} src={m['src']}\n"

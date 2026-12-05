@@ -18,11 +18,13 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from spare_change.errors import HarnessError
+
 FIVE_HOUR_SECONDS = 5 * 3600
 SEVEN_DAY_SECONDS = 7 * 24 * 3600
 
 
-class UsageError(Exception):
+class UsageError(HarnessError):
     """The usage JSON is malformed."""
 
 

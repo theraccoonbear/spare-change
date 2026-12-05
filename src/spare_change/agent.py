@@ -20,6 +20,7 @@ from spare_change import client, events, paths, protocol, tasks, templates, toke
 from spare_change.config import Config, config_path
 from spare_change.guard import HOLD_ENV, REAL
 from spare_change.mngr import Mngr
+from spare_change.runner import AgentRunner, CreateSpec, build_runner, mngr_create_args
 
 GUARD_BIN = "/opt/spare-change/bin"
 AGENT_PATH = f"{GUARD_BIN}:/usr/local/bin:/usr/bin:/bin"
@@ -60,6 +61,39 @@ def ensure_workspace() -> str:
     return str(ws)
 
 
+def create_spec(
+    cfg: Config,
+    env: dict[str, str],
+    name: str | None = None,
+    one_issue: str | None = None,
+    hold: bool = False,
+    model: str | None = None,
+) -> CreateSpec:
+    """What the runner needs to create the agent. Secrets go by name
+    (pass_env); the hold and one-issue settings are not secret and go by
+    value (env)."""
+    pass_env = [
+        var
+        for var in (tokens.CLAUDE_TOKEN, "SPARE_CHANGE_CONFIG", protocol.CAP_ENV)
+        if env.get(var)
+    ]
+    plain = [("PATH", AGENT_PATH)]
+    if hold:
+        plain.append((HOLD_ENV, "1"))
+    if one_issue:
+        plain.append((tasks.ONE_ISSUE_ENV, one_issue))
+        message = one_issue_message(cfg, one_issue, hold)
+    else:
+        message = initial_message(cfg)
+    return CreateSpec(
+        name=name or cfg.dispatcher.agent_name,
+        message=message,
+        pass_env=pass_env,
+        env=plain,
+        model=model or cfg.method.model,
+    )
+
+
 def create_args(
     cfg: Config,
     env: dict[str, str],
@@ -68,24 +102,8 @@ def create_args(
     hold: bool = False,
     model: str | None = None,
 ) -> list[str]:
-    """mngr create arguments. Secrets go by name (--pass-env); the hold and
-    one-issue settings are not secret and go by value (--env)."""
-    args = [name or cfg.dispatcher.agent_name, "--type", "claude", "--transfer", "none"]
-    args += ["--no-ensure-clean", "--no-connect", "--yes"]
-    for var in (tokens.CLAUDE_TOKEN, "SPARE_CHANGE_CONFIG", protocol.CAP_ENV):
-        if env.get(var):
-            args += ["--pass-env", var]
-    args += ["--env", f"PATH={AGENT_PATH}"]
-    if hold:
-        args += ["--env", f"{HOLD_ENV}=1"]
-    if one_issue:
-        args += ["--env", f"{tasks.ONE_ISSUE_ENV}={one_issue}"]
-        args += ["--message", one_issue_message(cfg, one_issue, hold)]
-    else:
-        args += ["--message", initial_message(cfg)]
-    # Arguments after -- go to the claude command (mngr create --help).
-    args += ["--", "--model", model or cfg.method.model]
-    return args
+    """mngr create arguments (see runner.mngr_create_args)."""
+    return mngr_create_args(cfg, create_spec(cfg, env, name, one_issue, hold, model))
 
 
 def create(
@@ -95,6 +113,7 @@ def create(
     one_issue: str | None = None,
     hold: bool = False,
     model: str | None = None,
+    runner: AgentRunner | None = None,
 ) -> int:
     if one_issue:
         try:
@@ -125,12 +144,12 @@ def create(
         os.environ.pop(var, None)
     os.environ[tokens.CLAUDE_TOKEN] = claude
     os.environ.setdefault("SPARE_CHANGE_CONFIG", str(config_path()))
-    mngr = mngr or Mngr()
+    runner = runner or build_runner(cfg, mngr)
     ws = ensure_workspace()
-    args = create_args(cfg, dict(os.environ), agent_name, one_issue, hold, model)
+    spec = create_spec(cfg, dict(os.environ), agent_name, one_issue, hold, model)
     old_umask = os.umask(0o077)
     try:
-        proc = mngr.create(args, cwd=ws)
+        proc = runner.create(spec, cwd=ws)
     finally:
         os.umask(old_umask)
         protect_env_files()
