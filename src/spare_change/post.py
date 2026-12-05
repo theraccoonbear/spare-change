@@ -7,10 +7,14 @@ call goes through the guard's normal comment-mode rules. It:
 
 1. updates the earlier triage comment (marker, written by the token user) or
    posts a new one, from comment_path;
-2. adds the suggested labels that already exist in the repo (never the opt-in
-   label; it never creates labels);
+2. adds the suggested labels that exist in the repo and are not yet on the
+   issue (never the opt-in label; it never creates labels). Labels already on
+   the issue are recorded as labels_already_present, not as added;
 3. records the comment URL and labels, sets the status to "done", and emits
-   task.posted, issue.commented and issue.labeled.
+   task.posted, issue.commented and issue.labeled (added labels only).
+
+It runs only in the broker container (the owner path), where gh runs
+directly with the token.
 """
 
 from __future__ import annotations
@@ -74,6 +78,15 @@ def _existing_labels(ctx: Context, repo: str) -> dict[str, str]:
     except (ValueError, KeyError, TypeError):
         raise PostError(f"gh label list returned bad JSON for {repo}") from None
     return {n.lower(): n for n in names}
+
+
+def _issue_labels(ctx: Context, repo: str, number: int) -> set[str]:
+    proc = _gh(ctx, ["issue", "view", str(number), "-R", repo, "--json", "labels"])
+    try:
+        data = json.loads(proc.stdout or "{}")
+        return {x["name"].lower() for x in data.get("labels") or []}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise PostError(f"gh issue view returned bad label JSON for {repo}#{number}") from None
 
 
 def _save(repo: str, number: int, updates: dict) -> dict:
@@ -151,15 +164,20 @@ def post(
 
     suggested = [s for s in rec.get("suggested_labels") or [] if s.strip()]
     applied: list[str] = []
+    present: list[str] = []
     skipped: list[str] = []
     label_error = None
     if suggested:
         try:
             existing = _existing_labels(ctx, repo.name)
+            on_issue = _issue_labels(ctx, repo.name, number)
             for name in suggested:
                 actual = existing.get(name.lower())
                 if actual is None or actual.lower() == repo.label.lower():
                     skipped.append(name)
+                elif actual.lower() in on_issue:
+                    if actual not in present:
+                        present.append(actual)
                 elif actual not in applied:
                     applied.append(actual)
             if applied:
@@ -182,6 +200,7 @@ def post(
         {
             "status": "held" if label_error else "done",
             "labels": applied,
+            "labels_already_present": present,
             "labels_skipped": skipped,
             "posted_at": events.now_iso(),
             "posted_by": "owner",
@@ -194,6 +213,7 @@ def post(
         "url": url,
         "action": action,
         "labels": applied,
+        "labels_already_present": present,
         "labels_skipped": skipped,
         "label_error": label_error,
         "status": final["status"],

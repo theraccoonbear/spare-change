@@ -121,6 +121,8 @@ def cmd_task(args) -> int:
             return 2
         print(f"comment ({res['action']}): {res['url']}")
         print(f"labels added: {', '.join(res['labels']) or 'none'}")
+        if res["labels_already_present"]:
+            print(f"labels already present: {', '.join(res['labels_already_present'])}")
         if res["labels_skipped"]:
             print(f"labels skipped (not in the repo, or the opt-in label): "
                   f"{', '.join(res['labels_skipped'])}")  # fmt: skip

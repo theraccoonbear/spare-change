@@ -389,10 +389,13 @@ That runs `spare-change task post` inside the broker container (the owner
 path; it refuses to run anywhere else). It checks every gh call against the
 guard, so the normal comment-mode rules apply, and runs gh directly there. It
 updates the earlier marked triage comment by the token user, or posts a new
-one, from `comment_path`; adds the suggested labels that already exist in
-the repo (never the opt-in label, and it never creates labels); records the
-comment URL with status `done`; and emits `issue.commented`,
-`issue.labeled` and `task.posted` with source `owner`.
+one, from `comment_path`; adds the suggested labels that exist in the repo
+and are not on the issue yet (never the opt-in label, and it never creates
+labels); records the comment URL with status `done`; and emits
+`issue.commented`, `issue.labeled` and `task.posted` with source `owner`.
+Suggested labels already on the issue are skipped and recorded as
+`labels_already_present` (in the output, the task record and the
+`task.posted` event), not reported as added.
 
 ## Event log
 

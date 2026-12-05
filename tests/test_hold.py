@@ -200,9 +200,12 @@ def test_create_validates_one_issue(make_config, run_cli, monkeypatch, mngr_reco
 class FakePostGh:
     """Answers every gh call that `task post` and the guard make."""
 
-    def __init__(self, earlier=None, labels=("bug", "Docs", "agent-ok"), login="me", url=True):
+    def __init__(
+        self, earlier=None, labels=("bug", "Docs", "agent-ok"), login="me", url=True, on_issue=()
+    ):
         self.earlier = earlier
         self.labels = list(labels)
+        self.on_issue = list(on_issue)
         self.login = login
         self.url = url
         self.calls: list[list[str]] = []
@@ -236,6 +239,8 @@ class FakePostGh:
             out = json.dumps([{"name": n} for n in self.labels])
         elif a[:2] == ["issue", "edit"]:
             out = "https://github.com/o/c/issues/2\n"
+        elif a[:2] == ["issue", "view"] and a[-1] == "labels":
+            out = json.dumps({"labels": [{"name": n} for n in self.on_issue]})
         elif a[:2] == ["issue", "view"]:
             out = json.dumps({"updatedAt": "2026-12-06T00:00:00Z"})
         else:
@@ -285,6 +290,48 @@ def test_post_creates_comment_and_adds_existing_labels(tmp_path, events_lines):
     assert ("task.posted", "owner") in types
     with pytest.raises(post.PostError, match="no held draft"):
         post.post(CFG, "o/c", 2, runner=gh, env={})
+
+
+def test_post_skips_labels_already_on_the_issue(tmp_path, events_lines):
+    held(tmp_path)
+    gh = FakePostGh(on_issue=("BUG",))
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["labels"] == ["Docs"]
+    assert res["labels_already_present"] == ["bug"]
+    assert res["labels_skipped"] == ["missing", "agent-ok"]
+    assert gh.writes()[-1] == ["issue", "edit", "2", "-R", "o/c", "--add-label", "Docs"]
+    rec = tasks.Store.load()[1]["issues"]["o/c#2"]
+    assert rec["labels"] == ["Docs"]
+    assert rec["labels_already_present"] == ["bug"]
+    labeled = [e for e in events_lines() if e["type"] == "issue.labeled"]
+    assert labeled[-1]["data"]["labels"] == ["Docs"]
+    posted = [e for e in events_lines() if e["type"] == "task.posted"][-1]["data"]
+    assert posted["labels"] == ["Docs"] and posted["labels_already_present"] == ["bug"]
+
+
+def test_post_all_labels_present_adds_nothing(tmp_path, events_lines):
+    held(tmp_path, suggested=("bug", "docs"))
+    gh = FakePostGh(on_issue=("bug", "docs"))
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["labels"] == [] and res["labels_already_present"] == ["bug", "Docs"]
+    assert not [c for c in gh.writes() if c[:2] == ["issue", "edit"]]
+    assert not [e for e in events_lines() if e["type"] == "issue.labeled"]
+
+
+def test_cli_post_prints_labels_already_present(tmp_path, monkeypatch, capsys):
+    from spare_change import cli
+
+    held(tmp_path)
+    monkeypatch.setenv("SPARE_CHANGE_ROLE", "broker")
+    monkeypatch.setattr(cli, "_load", lambda: CFG)
+    real_post = post.post
+    monkeypatch.setattr(
+        post, "post", lambda cfg, r, n: real_post(cfg, r, n, runner=FakePostGh(on_issue=("bug",)))
+    )
+    assert cli.main(["task", "post", "--repo", "o/c", "--issue", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "labels added: Docs" in out
+    assert "labels already present: bug" in out
 
 
 def test_post_updates_earlier_marked_comment(tmp_path):
