@@ -544,8 +544,26 @@ and agents) has no GitHub token.
   (`spare-change guard git`) denies only network writes (`git push`, which
   is not supported yet, `send-email`, `http-push`, `daemon`) and operations
   that execute configuration (`git config` writes, `--upload-pack`,
-  `--receive-pack`, `--exec`, `clone --template`, `-c` keys that can run
-  commands).
+  `--receive-pack`, `--exec`, `clone --template`, `clone --config`,
+  `--exec-path`, `--config-env`).
+- `git -c KEY=VALUE` is allowed only when every pair is on an exact
+  allow-list of hardening and display settings (the ones Claude Code passes
+  on its own background git calls: `core.askPass=`,
+  `core.hooksPath=/dev/null`, `core.fsmonitor=` or `false`,
+  `protocol.ext.allow=never`, `protocol.file.allow=never`,
+  `submodule.recurse=false`, `log.showSignature=false`,
+  `safe.bareRepository=explicit`, `log.mailmap=false`, `gc.auto=0`,
+  `maintenance.auto=false`, `diff.autoRefreshIndex=false`,
+  `hook.NAME.enabled=false`, `format.pretty` without `!`, backticks or
+  `$(`, `color.*` and `core.quotePath` with boolean-like values, and the one
+  exact `core.alternateRefsCommand` string Claude Code sends), the
+  subcommand only reads (status, log, diff, show, ls-files, ls-tree,
+  rev-parse, rev-list, for-each-ref, cat-file, branch listing, symbolic-ref
+  reads, config reads, merge-base, describe, blame, check-ignore), and any
+  `-C` or `--git-dir` stays inside `~/workspace`. No key that names a
+  program (sshCommand, pager, editor, credential.*, alias.*, gitProxy,
+  diff.external, *.command, *.textconv) is accepted. The list is
+  `GIT_C_EXACT` in `src/spare_change/guard.py`.
 - Limit: capabilities separate agents by policy, not by operating-system
   isolation. All agents run as the same user in one container, so an agent
   that reads another agent's mngr env file or process environment can use

@@ -834,20 +834,76 @@ GIT_NEVER = {
     "daemon": "serving repositories is not allowed",
 }
 GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin"}
+GIT_CONFIG_WRITE_FLAGS = {
+    "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
+    "--remove-section", "-e", "--edit",
+}  # fmt: skip
 # Flags that make git run a program on the remote or local side.
 GIT_EXEC_FLAGS = {"--upload-pack", "--receive-pack", "--exec"}
-# `git -c key=value` is allowed only for keys that cannot run commands.
-GIT_C_ALLOWED = re.compile(
-    r"^(credential\.|color\.|advice\.|user\.(name|email)$|init\.defaultbranch$|"
-    r"safe\.directory$|protocol\.version$|core\.quotepath$|http\.extraheader$)",
-    re.IGNORECASE,
+
+# `git -c KEY=VALUE` is allowed only when every pair is one of these hardening
+# or display settings (Claude Code passes them on its own background git
+# calls), the subcommand is read-only and local (GIT_C_SUBCOMMANDS), and -C or
+# --git-dir stays inside ~/workspace. Keys are matched case-insensitively.
+# Nothing here names a program to run, except the one exact
+# core.alternateRefsCommand string Claude Code sends.
+CLAUDE_ALTERNATE_REFS_COMMAND = (
+    "f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f"
 )
-_GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
-_CLONE_VALUE_FLAGS = {
-    "-b", "--branch", "-o", "--origin", "--depth", "--filter", "--reference", "-j",
-    "--jobs", "--shallow-since", "--shallow-exclude", "--separate-git-dir", "-c", "--config",
+_BOOL = {"true", "false"}
+_COLOR = {"always", "never", "auto", "true", "false"}
+GIT_C_EXACT: dict[str, set[str]] = {
+    "core.askpass": {""},
+    "core.hookspath": {"/dev/null"},
+    "core.fsmonitor": {"", "false"},
+    "protocol.ext.allow": {"never"},
+    "protocol.file.allow": {"never"},
+    "submodule.recurse": {"false"},
+    "log.showsignature": {"false"},
+    "safe.barerepository": {"explicit"},
+    "core.alternaterefscommand": {CLAUDE_ALTERNATE_REFS_COMMAND},
+    # Also sent by Claude Code; each only switches something off.
+    "log.mailmap": {"false"},
+    "gc.auto": {"0"},
+    "maintenance.auto": {"false"},
+    "diff.autorefreshindex": {"false"},
+}
+_HOOK_ENABLED = re.compile(r"^hook\.[a-z0-9-]+\.enabled$")
+GIT_C_SUBCOMMANDS = {
+    "status", "log", "diff", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
+    "for-each-ref", "cat-file", "branch", "symbolic-ref", "config", "merge-base",
+    "describe", "blame", "check-ignore",
 }  # fmt: skip
+_BRANCH_MUTATING = {
+    "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-f", "--force",
+    "-u", "--set-upstream-to", "--unset-upstream", "--edit-description", "-t", "--track",
+    "--no-track", "--create-reflog",
+}  # fmt: skip
+_BRANCH_VALUE_FLAGS = {
+    "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format",
+    "--sort", "--column",
+}  # fmt: skip
+_GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 _CLONE_DENY_FLAGS = {"-u", "--upload-pack", "--template"}
+
+
+def git_c_pair_allowed(pair: str) -> bool:
+    """One `-c KEY=VALUE` against the exact allow-list."""
+    if "=" not in pair:
+        return False
+    key, value = pair.split("=", 1)
+    key = key.lower()
+    if key in GIT_C_EXACT:
+        return value in GIT_C_EXACT[key]
+    if key == "format.pretty":
+        return "!" not in value and "`" not in value and "$(" not in value
+    if key == "color.ui" or (key.startswith("color.") and key.count(".") >= 1):
+        return value.lower() in _COLOR
+    if key == "core.quotepath":
+        return value.lower() in _BOOL
+    if _HOOK_ENABLED.match(key):
+        return value.lower() == "false"
+    return False
 
 
 def _under(path: Path, root: Path) -> bool:
@@ -858,39 +914,102 @@ def _under(path: Path, root: Path) -> bool:
         return False
 
 
-def _parse_git_globals(args: list[str], ctx: Context) -> tuple[Path, list[str], str | None]:
-    """Return (effective cwd, remaining args, denial reason)."""
-    cwd = ctx.cwd
+@dataclass
+class GitGlobals:
+    cwd: Path
+    rest: list[str]
+    c_pairs: list[str] = field(default_factory=list)
+    dirs: list[tuple[str, Path]] = field(default_factory=list)  # (-C or --git-dir, path)
+
+
+def _parse_git_globals(args: list[str], ctx: Context) -> tuple[GitGlobals, str | None]:
+    """Split global options from the subcommand; return a denial reason for
+    options that are never allowed."""
+    g = GitGlobals(ctx.cwd, [])
     i = 0
     while i < len(args):
         tok = args[i]
         if not tok.startswith("-"):
             break
         if tok in ("--version", "--help", "-h"):
-            return cwd, ["version"], None
+            g.rest = ["version"]
+            return g, None
         if tok == "-C":
             if i + 1 >= len(args):
-                return cwd, [], "git -C needs a path"
-            cwd = (cwd / args[i + 1]).resolve()
+                return g, "git -C needs a path"
+            g.cwd = (g.cwd / args[i + 1]).resolve()
+            g.dirs.append(("-C", g.cwd))
             i += 2
             continue
         if tok == "-c":
             if i + 1 >= len(args):
-                return cwd, [], "git -c needs key=value"
-            key = args[i + 1].split("=", 1)[0]
-            if not GIT_C_ALLOWED.match(key):
-                return cwd, [], f"git -c {key} is not allowed"
+                return g, "git -c needs key=value"
+            pair = args[i + 1]
+            if not git_c_pair_allowed(pair):
+                return g, f"git -c {pair.split('=', 1)[0]} is not allowed"
+            g.c_pairs.append(pair)
             i += 2
             continue
-        if tok in ("--git-dir", "--work-tree", "--exec-path") or tok.startswith(
-            ("--git-dir=", "--work-tree=", "--exec-path=")
-        ):
-            return cwd, [], f"git {tok.split('=')[0]} is not allowed"
+        if tok == "--config-env" or tok.startswith("--config-env="):
+            return g, "git --config-env is not allowed"
+        if tok in ("--git-dir", "--work-tree") or tok.startswith(("--git-dir=", "--work-tree=")):
+            name, eq, val = tok.partition("=")
+            if not eq:
+                if i + 1 >= len(args):
+                    return g, f"git {name} needs a path"
+                val = args[i + 1]
+                i += 1
+            path = (g.cwd / val).resolve()
+            if not _under(path, ctx.workspace):
+                return g, f"git {name} is not allowed outside {ctx.workspace}"
+            g.dirs.append((name, path))
+            i += 1
+            continue
+        if tok == "--exec-path" or tok.startswith("--exec-path="):
+            return g, "git --exec-path is not allowed"
         if tok in _GIT_GLOBAL_VALUE:
             i += 2
             continue
         i += 1
-    return cwd, args[i:], None
+    g.rest = args[i:]
+    return g, None
+
+
+def _read_only_with_c(rest: list[str]) -> bool:
+    """Whether the subcommand (and its arguments) only reads, for -c calls."""
+    sub, tail = rest[0], rest[1:]
+    if sub not in GIT_C_SUBCOMMANDS:
+        return False
+    if sub == "branch":
+        if any(t.split("=", 1)[0] in _BRANCH_MUTATING for t in tail):
+            return False
+        listing = any(t in ("-l", "--list") for t in tail)
+        skip = False
+        for t in tail:
+            if skip:
+                skip = False
+                continue
+            if t in _BRANCH_VALUE_FLAGS:
+                skip = True
+                continue
+            if not t.startswith("-") and not listing:
+                return False
+        return True
+    if sub == "symbolic-ref":
+        if any(t in ("-d", "--delete", "-m") for t in tail):
+            return False
+        return len([t for t in tail if not t.startswith("-")]) == 1
+    if sub == "config":
+        return _config_read_only(tail)
+    return True
+
+
+def _config_read_only(tail: list[str]) -> bool:
+    if any(t.split("=", 1)[0] in GIT_CONFIG_WRITE_FLAGS for t in tail):
+        return False
+    if tail and tail[0] in ("get", "list"):
+        return True
+    return any(t in GIT_CONFIG_READ_FLAGS for t in tail)
 
 
 def _clone_denial(rest: list[str]) -> str | None:
@@ -904,24 +1023,36 @@ def _clone_denial(rest: list[str]) -> str | None:
             key = rest[i + 1].split("=", 1)[0]
         elif tok.startswith("--config="):
             key = tok.split("=", 2)[1]
-        if key is not None and not GIT_C_ALLOWED.match(key):
+        if key is not None:
             return f"git clone --config {key} is not allowed"
     return None
 
 
 def check_git(args: list[str], ctx: Context) -> Verdict:
-    _cwd, rest, err = _parse_git_globals(args, ctx)
+    g, err = _parse_git_globals(args, ctx)
     if err:
         return Verdict(False, err)
+    rest = g.rest
     if not rest:
         return Verdict(True, "help")
     sub = rest[0]
+    if g.c_pairs:
+        key = g.c_pairs[0].split("=", 1)[0]
+        if not _read_only_with_c(rest):
+            return Verdict(
+                False, f"git -c {key} is not allowed with git {sub} (read-only subcommands only)"
+            )
+        for name, path in g.dirs:
+            if not _under(path, ctx.workspace):
+                return Verdict(
+                    False, f"git -c {key} is not allowed with {name} outside the workspace"
+                )
     if sub == "push":
         return Verdict(False, PUSH_DENIED)
     if sub in GIT_NEVER:
         return Verdict(False, f"git {sub}: {GIT_NEVER[sub]}")
     if sub == "config":
-        if any(t in GIT_CONFIG_READ_FLAGS for t in rest[1:]):
+        if _config_read_only(rest[1:]):
             return Verdict(True, "read")
         return Verdict(False, "git config may only read (--get, --list)")
     for tok in rest[1:]:

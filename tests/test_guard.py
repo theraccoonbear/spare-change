@@ -154,7 +154,7 @@ def test_triage_git(tmp_path):
         "--version",
         f"clone https://github.com/o/drafty {ws}/repos/o__drafty2",
         f"-C {ws}/repos/o__drafty status",
-        "-c credential.helper= fetch",
+        "-c core.askPass= -c protocol.ext.allow=never status --porcelain",
     ]
     for cmd in ok:
         v = check_git(cmd.split(), c)

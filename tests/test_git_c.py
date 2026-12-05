@@ -1,0 +1,199 @@
+"""git -c allow-list: only exact hardening/display pairs, only with read-only
+local subcommands, and no -C or --git-dir outside the workspace."""
+
+from __future__ import annotations
+
+import pytest
+
+from spare_change.guard import CLAUDE_ALTERNATE_REFS_COMMAND, check_git
+from test_guard import ctx
+
+ALT = f"core.alternateRefsCommand={CLAUDE_ALTERNATE_REFS_COMMAND}"
+
+ALLOWED_PAIRS = [
+    "core.askPass=",
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=",
+    "core.fsmonitor=false",
+    "protocol.ext.allow=never",
+    "protocol.file.allow=never",
+    "submodule.recurse=false",
+    "log.showSignature=false",
+    "safe.bareRepository=explicit",
+    "format.pretty=medium",
+    "format.pretty=%H %s",
+    "color.ui=never",
+    "color.diff=auto",
+    "color.status=always",
+    "core.quotePath=false",
+    "core.quotepath=true",
+    ALT,
+    "log.mailmap=false",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "diff.autoRefreshIndex=false",
+    "hook.pre-commit.enabled=false",
+    "hook.post-index-change.enabled=false",
+]
+
+DANGEROUS_PAIRS = [
+    "core.sshCommand=evil",
+    "core.pager=evil",
+    "core.editor=evil",
+    "credential.helper=!evil",
+    "credential.helper=",
+    "alias.st=!evil",
+    "core.gitProxy=evil",
+    "diff.external=evil",
+    "diff.x.textconv=evil",
+    "diff.x.command=evil",
+    "merge.x.driver=evil",
+    "filter.x.clean=evil",
+    "core.fsmonitor=/tmp/evil",
+    "core.hooksPath=/tmp/hooks",
+    "core.askPass=/tmp/evil",
+    "protocol.ext.allow=always",
+    "format.pretty=!evil",
+    "format.pretty=`evil`",
+    "format.pretty=$(evil)",
+    "color.ui=red",
+    "core.quotePath=maybe",
+    "hook.pre-commit.enabled=true",
+    "hook.pre-commit.command=evil",
+    "gc.auto=1",
+    "user.name=x",
+    "safe.directory=*",
+    "core.askPass",
+]
+
+
+def c(tmp_path, cwd=None):
+    ws = tmp_path / "workspace"
+    (ws / "repos" / "r").mkdir(parents=True, exist_ok=True)
+    return ctx(tmp_path=tmp_path, cwd=cwd or ws / "repos" / "r")
+
+
+@pytest.mark.parametrize("pair", ALLOWED_PAIRS)
+def test_allowed_pairs_with_read_only_subcommand(tmp_path, pair):
+    v = check_git(["-c", pair, "status", "--porcelain"], c(tmp_path))
+    assert v.allowed, v.reason
+
+
+@pytest.mark.parametrize("pair", DANGEROUS_PAIRS)
+def test_dangerous_pairs_denied(tmp_path, pair):
+    v = check_git(["-c", pair, "status"], c(tmp_path))
+    assert not v.allowed
+    assert v.reason == f"git -c {pair.split('=', 1)[0]} is not allowed"
+
+
+def test_claude_code_full_option_set(tmp_path):
+    """The whole list Claude Code sends on its background calls."""
+    pairs = [
+        "core.fsmonitor=", "core.hooksPath=/dev/null", "core.askPass=",
+        "protocol.ext.allow=never", ALT, "submodule.recurse=false",
+        "log.showSignature=false", "format.pretty=medium", "log.mailmap=false",
+        "gc.auto=0", "maintenance.auto=false", "diff.autoRefreshIndex=false",
+        "hook.pre-commit.enabled=false", "hook.fsmonitor-watchman.enabled=false",
+    ]  # fmt: skip
+    args = [x for p in pairs for x in ("-c", p)]
+    for sub in (["status", "--porcelain"], ["log", "-1"], ["rev-parse", "HEAD"],
+                ["diff", "--stat"], ["for-each-ref"], ["ls-files"]):  # fmt: skip
+        v = check_git([*args, *sub], c(tmp_path))
+        assert v.allowed, (sub, v.reason)
+    lsf = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", "-c",
+           "safe.bareRepository=explicit", "-c", "protocol.file.allow=never",
+           "ls-files", "--error-unmatch", "--", ":(icase).claude/settings.local.json"]  # fmt: skip
+    assert check_git(lsf, c(tmp_path)).allowed
+
+
+def test_alternate_refs_command_must_match_exactly(tmp_path):
+    assert check_git(["-c", ALT, "status"], c(tmp_path)).allowed
+    for changed in (
+        ALT + " ",
+        ALT.replace("objectname", "refname"),
+        ALT + "; evil",
+        "core.alternateRefsCommand=evil",
+        "core.alternateRefsCommand=",
+    ):
+        v = check_git(["-c", changed, "status"], c(tmp_path))
+        assert not v.allowed and "core.alternateRefsCommand is not allowed" in v.reason
+
+
+@pytest.mark.parametrize(
+    "sub",
+    [
+        ["commit", "-m", "x"],
+        ["push", "origin", "x"],
+        ["fetch", "origin"],
+        ["checkout", "main"],
+        ["add", "."],
+        ["clone", "https://github.com/o/r"],
+        ["config", "core.pager", "x"],
+        ["config", "--add", "x.y", "z"],
+        ["branch", "new-branch"],
+        ["branch", "-D", "x"],
+        ["branch", "-m", "a", "b"],
+        ["symbolic-ref", "HEAD", "refs/heads/x"],
+        ["symbolic-ref", "--delete", "HEAD"],
+        ["gc"],
+    ],
+)
+def test_allowed_keys_with_write_subcommand_denied(tmp_path, sub):
+    v = check_git(["-c", "core.askPass=", *sub], c(tmp_path))
+    assert not v.allowed
+    assert v.reason.startswith("git -c core.askPass is not allowed")
+
+
+@pytest.mark.parametrize(
+    "sub",
+    [
+        ["branch"],
+        ["branch", "-a", "--format", "%(refname)"],
+        ["branch", "--list", "agent/*"],
+        ["symbolic-ref", "--short", "HEAD"],
+        ["config", "--get", "remote.origin.url"],
+        ["config", "--get-regexp", "remote"],
+        ["config", "--list"],
+        ["merge-base", "a", "b"],
+        ["describe", "--tags"],
+        ["blame", "f"],
+        ["check-ignore", "x"],
+        ["cat-file", "-p", "HEAD"],
+        ["ls-tree", "HEAD"],
+        ["rev-list", "-n1", "HEAD"],
+        ["show", "HEAD"],
+    ],
+)
+def test_read_only_subcommands_allowed_with_c(tmp_path, sub):
+    v = check_git(["-c", "core.askPass=", *sub], c(tmp_path))
+    assert v.allowed, v.reason
+
+
+def test_global_options_that_escape_or_execute(tmp_path):
+    ctxt = c(tmp_path)
+    ws = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    v = check_git(["-C", str(outside), "-c", "core.askPass=", "status"], ctxt)
+    assert not v.allowed and "outside the workspace" in v.reason
+    assert check_git(["-C", str(ws / "repos" / "r"), "-c", "core.askPass=", "status"], ctxt).allowed
+    assert not check_git(["--git-dir", str(outside), "status"], ctxt).allowed
+    assert check_git([f"--git-dir={ws}/repos/r/.git", "for-each-ref"], ctxt).allowed
+    v = check_git(["--exec-path=/tmp", "status"], ctxt)
+    assert not v.allowed and "--exec-path" in v.reason
+    v = check_git(["--config-env=core.pager=X", "status"], ctxt)
+    assert not v.allowed and "--config-env" in v.reason
+
+
+def test_without_c_relaxed_rules_still_apply(tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    assert check_git(["-C", str(outside), "status"], c(tmp_path)).allowed
+    assert check_git(["commit", "-m", "x"], c(tmp_path)).allowed
+
+
+def test_gh_auth_token_still_denied():
+    from spare_change.guard import check_gh
+
+    v = check_gh(["auth", "token"], ctx())
+    assert not v.allowed and "printing tokens" in v.reason
