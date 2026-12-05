@@ -1023,12 +1023,49 @@ def _remote_read_only(tail: list[str]) -> bool:
     return False
 
 
+_CONFIG_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+_CONFIG_SUBSECTION_KEY = re.compile(r"^[A-Za-z0-9-]+\.[^\n]+\.[A-Za-z0-9-]+$")
+_CONFIG_KEY_READ_FLAGS = {
+    "--global", "--system", "--local", "--worktree", "--show-origin", "--show-scope",
+    "--null", "-z", "--bool", "--int",
+}  # fmt: skip
+_CONFIG_KEY_DENIED_WORDS = {"set", "unset", "edit", "rename-section", "remove-section"}
+
+
+def _config_key_read(tail: list[str]) -> bool:
+    """`git config KEY`: exactly one positional (the key) plus read-scope options."""
+    keys: list[str] = []
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        if tok == "--default":
+            if i + 1 >= len(tail):
+                return False
+            i += 2
+            continue
+        if tok.startswith(("--type=", "--default=")) or tok in _CONFIG_KEY_READ_FLAGS:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        keys.append(tok)
+        i += 1
+    if len(keys) != 1:
+        return False
+    key = keys[0]
+    if key in _CONFIG_KEY_DENIED_WORDS:
+        return False
+    return bool(_CONFIG_KEY.match(key) or _CONFIG_SUBSECTION_KEY.match(key))
+
+
 def _config_read_only(tail: list[str]) -> bool:
     if any(t.split("=", 1)[0] in GIT_CONFIG_WRITE_FLAGS for t in tail):
         return False
     if tail and tail[0] in ("get", "list"):
         return True
-    return any(t in GIT_CONFIG_READ_FLAGS for t in tail)
+    if any(t in GIT_CONFIG_READ_FLAGS for t in tail):
+        return True
+    return _config_key_read(tail)
 
 
 def _clone_denial(rest: list[str]) -> str | None:

@@ -262,3 +262,38 @@ def test_git_denial_event_logs_full_argv(tmp_path, monkeypatch):
     assert len(seen[-1][1]["args"]) == guard.GIT_ARGS_LOG_MAX
     guard._deny("gh", long_args, verdict, "comment")
     assert len(seen[-1][1]["args"]) == 300
+
+
+CONFIG_KEY_ALLOWED = [
+    ["config", "user.name"],
+    ["config", "--local", "core.bare"],
+    ["config", "--show-origin", "user.email"],
+    ["config", "--type=bool", "--default", "false", "core.bare"],
+    ["config", "remote.origin.url"],
+]
+CONFIG_KEY_DENIED = [
+    ["config", "user.name", "Bob"],
+    ["config", "--unset", "user.name"],
+    ["config", "--file", "x", "user.name"],
+    ["config", "-e"],
+    ["config", "set", "user.name", "x"],
+    ["config", "--add", "a.b", "c"],
+    ["config", "set"],
+    ["config", "edit"],
+    ["config", "--global", "user.name", "Bob"],
+    ["config", "--blob", "x", "user.name"],
+]
+
+
+@pytest.mark.parametrize("sub", CONFIG_KEY_ALLOWED)
+@pytest.mark.parametrize("pairs", [[], ["-c", "core.askPass=", "-c", "gc.auto=0"]])
+def test_config_single_key_read_allowed(tmp_path, sub, pairs):
+    v = check_git([*pairs, *sub], c(tmp_path))
+    assert v.allowed, v.reason
+
+
+@pytest.mark.parametrize("sub", CONFIG_KEY_DENIED)
+@pytest.mark.parametrize("pairs", [[], ["-c", "core.askPass=", "-c", "gc.auto=0"]])
+def test_config_single_key_write_denied(tmp_path, sub, pairs):
+    v = check_git([*pairs, *sub], c(tmp_path))
+    assert not v.allowed
