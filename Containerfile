@@ -79,6 +79,7 @@ RUN uv sync --frozen --no-install-project
 COPY README.md config.toml ./
 COPY src/ src/
 COPY templates/ templates/
+COPY skills/ skills/
 COPY tests/ tests/
 COPY guard/ guard/
 COPY host/ host/

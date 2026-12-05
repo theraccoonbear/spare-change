@@ -71,6 +71,7 @@ def test_resume_message_identical():
 def test_every_template_file_is_covered():
     names = sorted(p.name for p in TEMPLATES.glob("*.md"))
     assert names == [
+        "AGENTS.md",
         "initial-message.md",
         "one-issue-held-message.md",
         "one-issue-message.md",
@@ -104,3 +105,15 @@ def test_other_braces_are_literal(monkeypatch, tmp_path):
     (tmp_path / "t.md").write_text("{a} {B} {} {x y}\n")
     monkeypatch.setenv(templates.ENV, str(tmp_path))
     assert templates.render("t.md", a="1") == "1 {B} {} {x y}\n"
+
+
+def test_agents_md_follows_the_skill():
+    skill = (TEMPLATES.parent / "skills/spare-change-triage/SKILL.md").read_text()
+    agents = (TEMPLATES / "AGENTS.md").read_text()
+    assert not agents.startswith("---")
+    headings = [ln for ln in skill.splitlines() if ln.startswith("## ")]
+    assert headings
+    for heading in headings:
+        assert heading in agents
+    for hard_rule in ("Hold mode", "Posting to GitHub", "spare-change task next"):
+        assert hard_rule in agents
