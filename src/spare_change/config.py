@@ -212,12 +212,9 @@ class Config(_Strict):
             if key in seen:
                 raise ValueError(f"repo {repo.name} is listed more than once")
             seen.add(key)
-            if MODE_ORDER[self.autonomy.mode] > MODE_ORDER[repo.max_mode]:
-                raise ValueError(
-                    f"autonomy.mode '{self.autonomy.mode}' exceeds the max_mode"
-                    f" '{repo.max_mode}' of repo {repo.name}; lower autonomy.mode or"
-                    " raise that repo's max_mode"
-                )
+        # autonomy.mode is a global ceiling, so it may exceed a repo's max_mode:
+        # the effective mode min(autonomy.mode, repo.mode) never does, because
+        # repo.mode <= repo.max_mode is checked per repo.
         return self
 
     def repo(self, name: str) -> RepoConfig | None:
@@ -227,7 +224,8 @@ class Config(_Strict):
         return None
 
     def effective_mode(self, repo: RepoConfig | str | None) -> str:
-        """min(global mode, repo mode). Unknown repos get triage (read-only)."""
+        """min(autonomy.mode, repo mode), never above the repo's max_mode.
+        Repos not in the config get triage (read-only)."""
         if isinstance(repo, str):
             repo = self.repo(repo)
         if repo is None:

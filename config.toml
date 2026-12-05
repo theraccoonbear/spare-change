@@ -65,11 +65,18 @@ probe_minutes = 10
 host_usage_file = "/var/lib/spare-change/host-usage/latest.json"
 
 [autonomy]
-# What the agent may do on GitHub: "triage" (read only, reports stay local),
-# "comment" (also comment on issues and PRs) or "draft-pr" (also push branches
-# and open draft PRs). Must not exceed any repo's max_mode. [guard]
-mode = "triage"
-# draft-pr mode: no new PR while this many own draft PRs are open. [guard]
+# Global ceiling for what the agent may do on GitHub. Each repo gets
+# min(autonomy.mode, repo mode); repos not listed below are read-only.
+#   "triage"    read only; triage reports stay local
+#   "comment"   also, on that repo's issues only: one triage comment per issue,
+#               labels, title and body edits, closing as not planned or
+#               duplicate with a comment, and creating a missing suggested label
+#   "draft-pr"  also push agent branches and open draft PRs (never ready,
+#               merged or auto-merged)
+# See the mode table in README. [guard]
+mode = "comment"
+# draft-pr mode: no new PR while this many own draft PRs are open (across all
+# listed repos). [guard]
 max_open_draft_prs = 3
 # draft-pr mode: at most this many new PRs per UTC day. [guard]
 max_new_prs_per_day = 2
@@ -89,10 +96,12 @@ one_issue_at_a_time = true
 # Repos the agent works on. All open issues are triaged; the label marks issues
 # the owner has approved for draft-PR work later.
 #   name          owner/repo
-#   label         opt-in label for work beyond triage [agent instruction]
+#   label         opt-in label the owner adds to approve draft-PR work; the
+#                 agent may not add or remove it [guard]
 #   mode          this repo's mode; effective mode = min(autonomy.mode, mode) [guard]
 #   max_mode      highest mode this repo may ever use; config fails to load if
-#                 mode or autonomy.mode exceeds it [guard]
+#                 mode exceeds it. autonomy.mode may exceed it, because the
+#                 effective mode is capped by mode anyway. [guard]
 #   priority      lower numbers are triaged first [dispatcher]
 #   test_command  how to run the repo's tests, if known [agent instruction]
 #   notes         context for the agent [agent instruction]
@@ -100,7 +109,7 @@ one_issue_at_a_time = true
 [[repos]]
 name = "theraccoonbear/exprforge"
 label = "agent-ok"
-mode = "triage"
+mode = "comment"
 max_mode = "draft-pr"
 priority = 1
 notes = ""
@@ -108,7 +117,7 @@ notes = ""
 [[repos]]
 name = "theraccoonbear/FunBunRun"
 label = "agent-ok"
-mode = "triage"
+mode = "comment"
 max_mode = "draft-pr"
 priority = 1
 notes = ""
@@ -116,7 +125,7 @@ notes = ""
 [[repos]]
 name = "theraccoonbear/Simcockify"
 label = "agent-ok"
-mode = "triage"
+mode = "comment"
 max_mode = "draft-pr"
 priority = 2
 notes = ""

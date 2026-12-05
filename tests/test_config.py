@@ -13,7 +13,7 @@ def test_committed_config_loads():
     cfg = load_config(ROOT / "config.toml", env={})
     assert cfg.dispatcher.agent_name == "spare-change"
     assert cfg.dispatcher.dry_run is True
-    assert cfg.autonomy.mode == "triage"
+    assert cfg.autonomy.mode == "comment"
     assert [r.name for r in cfg.repos_by_priority()] == [
         "theraccoonbear/exprforge",
         "theraccoonbear/FunBunRun",
@@ -24,7 +24,10 @@ def test_committed_config_loads():
     assert ssg is not None
     assert ssg.max_mode == "triage"
     assert "BASIC" in ssg.notes
-    assert all(r.mode == "triage" for r in cfg.repos)
+    assert ssg.mode == "triage"
+    assert cfg.effective_mode(ssg) == "triage"
+    others = [r for r in cfg.repos if r is not ssg]
+    assert all(r.mode == "comment" and cfg.effective_mode(r) == "comment" for r in others)
 
 
 def test_defaults_match_documented_schema():
@@ -48,13 +51,18 @@ def test_repo_mode_exceeds_max_mode():
     assert "repo o/r: mode 'draft-pr' exceeds its max_mode 'comment'" in str(exc.value)
 
 
-def test_global_mode_exceeds_repo_max_mode():
-    with pytest.raises(ConfigError) as exc:
-        parse_config(
-            {"autonomy": {"mode": "comment"}, "repos": [{"name": "o/r", "max_mode": "triage"}]}
-        )
-    msg = str(exc.value)
-    assert "autonomy.mode 'comment' exceeds the max_mode 'triage' of repo o/r" in msg
+def test_global_mode_is_a_ceiling_not_capped_by_max_mode():
+    cfg = parse_config(
+        {
+            "autonomy": {"mode": "draft-pr"},
+            "repos": [
+                {"name": "o/r", "max_mode": "triage"},
+                {"name": "o/c", "mode": "comment", "max_mode": "comment"},
+            ],
+        }
+    )
+    assert cfg.effective_mode("o/r") == "triage"
+    assert cfg.effective_mode("o/c") == "comment"
 
 
 def test_effective_mode_is_minimum():
