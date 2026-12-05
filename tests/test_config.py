@@ -18,6 +18,7 @@ def test_committed_config_loads():
         "theraccoonbear/exprforge",
         "theraccoonbear/FunBunRun",
         "theraccoonbear/Simcockify",
+        "theraccoonbear/spare-change",
         "theraccoonbear/Super-Spaceguy-Shooter",
     ]
     ssg = cfg.repo("theraccoonbear/super-spaceguy-shooter")
