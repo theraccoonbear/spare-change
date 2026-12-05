@@ -554,13 +554,18 @@ startup line show which source is used (and the length, never the value).
 ### Leak hygiene
 
 - `make hooks` installs `.git/hooks/pre-commit` as a link to
-  `scripts/pre-commit.sh`. It runs gitleaks (`gitleaks git --staged`) on the
-  staged changes and blocks the commit if it finds a secret. It refuses to
-  replace an existing hook.
-- `make leaks` scans the full git history (`gitleaks git`).
+  `scripts/pre-commit.sh`. It produces the staged patch on the host
+  (`git diff --cached --unified=0`) and pipes it to `gitleaks stdin`, so it
+  works in git worktrees, where the container could not follow the `.git`
+  file. It blocks the commit on a finding, and also if the diff or the scan
+  fails (fail closed); an empty diff passes. It refuses to replace an
+  existing hook.
+- `make leaks` scans the full git history (`gitleaks git`), mounting the
+  common git dir (`git rev-parse --git-common-dir`) read-only, so it also
+  works from a worktree.
 - Both run `scripts/gitleaks.sh`: the gitleaks image pinned by digest
-  (v8.30.1, from docker.io/zricethezav/gitleaks), with `--network=none`, the
-  repo mounted read-only, and findings redacted in the output.
+  (v8.30.1, from docker.io/zricethezav/gitleaks), with `--network=none`, nothing
+  writable mounted, and findings redacted in the output.
 
 ## GitHub broker
 
