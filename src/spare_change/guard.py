@@ -836,7 +836,21 @@ GIT_NEVER = {
     "http-push": "pushing is not supported",
     "daemon": "serving repositories is not allowed",
 }
-GIT_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin"}
+# Explicit read actions of `git config`, with the (min, max) positionals each takes.
+GIT_CONFIG_READ_ACTIONS = {
+    "--get": (1, 2),
+    "--get-all": (1, 2),
+    "--get-regexp": (1, 2),
+    "--get-urlmatch": (2, 2),
+    "--list": (0, 0),
+    "-l": (0, 0),
+}
+# Options that only modify what a read action prints or where it looks. They
+# never make a call read-only on their own.
+GIT_CONFIG_READ_MODIFIERS = {
+    "--global", "--system", "--local", "--worktree", "--show-origin", "--show-scope",
+    "--null", "-z", "--name-only", "--bool", "--int", "--bool-or-int", "--path",
+}  # fmt: skip
 GIT_CONFIG_WRITE_FLAGS = {
     "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
     "--remove-section", "-e", "--edit",
@@ -1029,7 +1043,9 @@ _CONFIG_KEY_READ_FLAGS = {
     "--global", "--system", "--local", "--worktree", "--show-origin", "--show-scope",
     "--null", "-z", "--bool", "--int",
 }  # fmt: skip
-_CONFIG_KEY_DENIED_WORDS = {"set", "unset", "edit", "rename-section", "remove-section"}
+_CONFIG_KEY_DENIED_WORDS = {
+    "get", "list", "set", "unset", "edit", "rename-section", "remove-section",
+}  # fmt: skip
 
 
 def _config_key_read(tail: list[str]) -> bool:
@@ -1058,14 +1074,50 @@ def _config_key_read(tail: list[str]) -> bool:
     return bool(_CONFIG_KEY.match(key) or _CONFIG_SUBSECTION_KEY.match(key))
 
 
+def _config_action_read(tail: list[str]) -> bool:
+    """Explicit read actions: --get*, --list, and the `get` / `list` subcommands."""
+    actions: list[str] = []
+    get_flags: list[str] = []
+    positionals: list[str] = []
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        if tok in ("--default", "--type"):
+            if i + 1 >= len(tail):
+                return False
+            i += 2
+            continue
+        if tok.startswith(("--type=", "--default=")) or tok in GIT_CONFIG_READ_MODIFIERS:
+            i += 1
+            continue
+        if tok in GIT_CONFIG_READ_ACTIONS:
+            actions.append(tok)
+        elif tok in ("--all", "--regexp"):
+            get_flags.append(tok)
+        elif tok.startswith("-"):
+            return False
+        else:
+            positionals.append(tok)
+        i += 1
+    if len(actions) > 1:
+        return False
+    if actions:
+        if get_flags:
+            return False
+        low, high = GIT_CONFIG_READ_ACTIONS[actions[0]]
+        return low <= len(positionals) <= high
+    if positionals and positionals[0] == "list":
+        return len(positionals) == 1 and not get_flags
+    if positionals and positionals[0] == "get":
+        return 2 <= len(positionals) <= 3 and len(get_flags) <= 1
+    return False
+
+
 def _config_read_only(tail: list[str]) -> bool:
+    """Read-only only with an explicit read action or the bare single-key read."""
     if any(t.split("=", 1)[0] in GIT_CONFIG_WRITE_FLAGS for t in tail):
         return False
-    if tail and tail[0] in ("get", "list"):
-        return True
-    if any(t in GIT_CONFIG_READ_FLAGS for t in tail):
-        return True
-    return _config_key_read(tail)
+    return _config_action_read(tail) or _config_key_read(tail)
 
 
 def _clone_denial(rest: list[str]) -> str | None:
