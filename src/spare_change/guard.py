@@ -847,9 +847,12 @@ GIT_CONFIG_READ_ACTIONS = {
 }
 # Options that only modify what a read action prints or where it looks. They
 # never make a call read-only on their own.
+# --includes / --no-includes choose whether include.path files are followed
+# while looking values up (Claude Code sends `--local --includes -z --list`).
 GIT_CONFIG_READ_MODIFIERS = {
     "--global", "--system", "--local", "--worktree", "--show-origin", "--show-scope",
     "--null", "-z", "--name-only", "--bool", "--int", "--bool-or-int", "--path",
+    "--includes", "--no-includes",
 }  # fmt: skip
 GIT_CONFIG_WRITE_FLAGS = {
     "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
@@ -1041,7 +1044,7 @@ _CONFIG_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
 _CONFIG_SUBSECTION_KEY = re.compile(r"^[A-Za-z0-9-]+\.[^\n]+\.[A-Za-z0-9-]+$")
 _CONFIG_KEY_READ_FLAGS = {
     "--global", "--system", "--local", "--worktree", "--show-origin", "--show-scope",
-    "--null", "-z", "--bool", "--int",
+    "--null", "-z", "--bool", "--int", "--includes", "--no-includes",
 }  # fmt: skip
 _CONFIG_KEY_DENIED_WORDS = {
     "get", "list", "set", "unset", "edit", "rename-section", "remove-section",
