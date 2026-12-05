@@ -4,6 +4,20 @@ Notes only. Nothing here is implemented yet, except the first host-side piece
 named below. Comment mode (see README, "Modes") is implemented and enabled for
 three repos; its first live run is listed below.
 
+## Egress allowlist proxy
+
+- The agent process can read the Claude token (Claude Code needs it; see
+  README, "Secrets"). A prompt injection could try to send it, or anything
+  else the agent can read, to an outside host.
+- Mitigation: the `spare-change` service gets no direct internet access; its
+  traffic goes through an HTTP(S) proxy (a third compose service) that allows
+  only the hosts it needs: the Anthropic API and Claude login hosts, and
+  github.com for plain https clones. The broker keeps its own direct access
+  to api.github.com.
+- To decide: CONNECT-only allowlisting by host name versus TLS inspection
+  (not wanted), how mngr and Claude Code pick up `HTTPS_PROXY`, and logging
+  of denied hosts as events.
+
 ## Host-side pieces
 
 `host/statusline-recorder.sh` (see README, "Host quota recorder") is the first

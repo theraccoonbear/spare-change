@@ -3,6 +3,10 @@
 #                 GitHub token: gh calls go to the broker over its socket.
 #   broker        the only place the GitHub token exists. Serves the socket in
 #                 the broker-sock volume and runs the owner's `task post`.
+#
+# Tokens are podman secrets (`make secrets-import`, `make rotate-*-token`),
+# each mounted into only the service that needs it, at /run/secrets/NAME.
+# .env holds only non-secret settings such as DRY_RUN.
 services:
   spare-change:
     build:
@@ -12,6 +16,9 @@ services:
     env_file: .env
     environment:
       SPARE_CHANGE_CONFIG: /etc/spare-change/config.toml
+      CLAUDE_CODE_OAUTH_TOKEN_FILE: /run/secrets/spare-change-claude-token
+    secrets:
+      - spare-change-claude-token
     restart: unless-stopped
     volumes:
       - agent-home:/home/agent
@@ -27,16 +34,18 @@ services:
       dockerfile: Containerfile
     image: localhost/spare-change:latest
     entrypoint: ["tini", "--", "spare-change", "broker", "serve"]
-    env_file: .env
     environment:
       SPARE_CHANGE_CONFIG: /etc/spare-change/config.toml
       SPARE_CHANGE_ROLE: broker
+      GH_TOKEN_FILE: /run/secrets/spare-change-gh-token
       # gh config, registry and token state live here, not in agent-home, so
       # nothing the agent writes is read as configuration by the broker.
       HOME: /var/lib/spare-change/broker
       GH_CONFIG_DIR: /var/lib/spare-change/broker/gh
       # tasks.json, triage drafts and events.jsonl for the owner path.
       SPARE_CHANGE_HOME: /home/agent/.spare-change
+    secrets:
+      - spare-change-gh-token
     restart: unless-stopped
     volumes:
       - broker-state:/var/lib/spare-change/broker
@@ -48,3 +57,9 @@ volumes:
   agent-home:
   broker-sock:
   broker-state:
+
+secrets:
+  spare-change-gh-token:
+    external: true
+  spare-change-claude-token:
+    external: true

@@ -7,17 +7,26 @@ BROKER := broker
 EXEC := $(COMPOSE) exec -T $(SVC)
 BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
 SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
-	scripts/agent-create.sh
+	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
 
 .DEFAULT_GOAL := help
 .PHONY: help setup host-dir build up down restart logs status tick config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post \
-	broker-logs seed attach triage-report
+	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+
+secrets-import: ## Move the tokens from .env into podman secrets (prints lengths only)
+	CONTAINER="$(CONTAINER)" scripts/secrets-import.sh .env
+
+rotate-gh-token: ## Replace the GitHub token secret (hidden prompt or stdin), recreate broker
+	CONTAINER="$(CONTAINER)" COMPOSE="$(COMPOSE)" scripts/rotate-secret.sh gh
+
+rotate-claude-token: ## Replace the Claude token secret, recreate the spare-change service
+	CONTAINER="$(CONTAINER)" COMPOSE="$(COMPOSE)" scripts/rotate-secret.sh claude
 
 setup: host-dir ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env

@@ -19,13 +19,15 @@ below and `skills/spare-change-triage/SKILL.md`).
 ## Setup
 
 1. `make setup` copies `.env.example` to `.env` (if absent) and builds the image.
-2. On any machine with a browser, run `claude setup-token` and put the token in
-   `.env` as `CLAUDE_CODE_OAUTH_TOKEN`. It must be a Max login token, never an
-   API key.
-3. Create a GitHub fine-grained token and put it in `.env` as `GH_TOKEN`.
-   Limit it to the repos listed in `config.toml` and give it the permissions
-   of the highest mode any of them uses (table in "Modes"). The agent posts
-   as the owner of this token; there is no separate bot account.
+2. On any machine with a browser, run `claude setup-token`, then store the
+   token with `make rotate-claude-token` (hidden prompt). It must be a Max
+   login token, never an API key.
+3. Create a GitHub fine-grained token and store it with `make
+   rotate-gh-token`. Limit it to the repos listed in `config.toml`, give it
+   the permissions of the highest mode any of them uses (table in "Modes"),
+   and an expiry of 90 days. The agent posts as the owner of this token;
+   there is no separate bot account. Both tokens are podman secrets; see
+   "Secrets".
 4. Review `config.toml` (walkthrough below). `make config` validates it inside
    the container.
 5. `make up` starts the dispatcher, in dry run by default.
@@ -37,9 +39,10 @@ below and `skills/spare-change-triage/SKILL.md`).
    `make triage-report` lists the reports, `make attach` attaches to the
    agent's tmux session (detach with Ctrl-b d).
 
-`.env` holds only the two secrets (and optionally `DRY_RUN`). Older variables
-such as `AGENT_NAME` or `TARGET_REPOS` are no longer read; their settings are
-in `config.toml`.
+`.env` holds no tokens, only optional settings such as `DRY_RUN`. Older
+variables such as `AGENT_NAME` or `TARGET_REPOS` are no longer read; their
+settings are in `config.toml`. An older `.env` that still has the tokens is
+migrated with `make secrets-import` (see "Secrets").
 
 ### From dry run to live
 
@@ -430,6 +433,51 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 
 The container runs `tini -- spare-change dispatch`, which loops and exits
 promptly on SIGTERM.
+
+## Secrets
+
+The two tokens are podman secrets, each mounted into only the service that
+needs it, at `/run/secrets/NAME` (podman-compose 1.6.0 maps the compose
+`secrets:` key with `external: true` to `podman run --secret`):
+
+| Secret | Service | Read via |
+| --- | --- | --- |
+| `spare-change-gh-token` | `broker` only | `GH_TOKEN_FILE=/run/secrets/spare-change-gh-token` |
+| `spare-change-claude-token` | `spare-change` only | `CLAUDE_CODE_OAUTH_TOKEN_FILE=/run/secrets/spare-change-claude-token` |
+
+The app reads `GH_TOKEN_FILE` and `CLAUDE_CODE_OAUTH_TOKEN_FILE` first. The
+plain `GH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` variables still work as a
+fallback, with a warning; `spare-change status` and the dispatcher's
+startup line show which source is used (and the length, never the value).
+
+- Migration: `make secrets-import` reads `CLAUDE_CODE_OAUTH_TOKEN` and
+  `GH_TOKEN` from `.env` without printing them, creates the secrets, checks
+  that each exists with the right length, and only then removes those two
+  lines from `.env`, keeping everything else.
+- Rotation: `make rotate-gh-token` and `make rotate-claude-token` read the
+  new value from a hidden prompt (or from stdin, for example `make
+  rotate-gh-token < file`), replace the secret, and recreate only the
+  affected service (`podman compose up -d --no-deps --force-recreate`; a
+  plain restart keeps the old secret mounted). Recreating `spare-change`
+  stops running agents; existing mngr agents keep the old Claude token in
+  their env file, so destroy and recreate them after a Claude rotation.
+- Expiry: give the GitHub token a 90-day expiry and rotate it with `make
+  rotate-gh-token`. The broker reads the token's expiry from GitHub's
+  `github-authentication-token-expiration` response header (`gh api -i
+  user`) at start and every 6 hours. `spare-change status` shows the date,
+  and a `token.expiring` event is written once per day when fewer than 14
+  days remain. `podman compose exec broker spare-change broker check-token`
+  checks it now.
+- The Claude token is still readable by the agent. Claude Code needs it, so
+  mngr gets it by name (`--pass-env`) and stores it in the agent's env file
+  (`~/.mngr/agents/<id>/env` on the agent-home volume), which the agent
+  process sources. `agent create` runs mngr with umask 077 and sets the mngr
+  env files to mode 0600, which keeps them from other users but not from the
+  agent, which runs as the same user. mngr's `--env-file` option only copies
+  a file's values into that same env file, so it does not help. A prompt
+  injection could therefore read the Claude token. The mitigation is the
+  egress allowlist proxy in `docs/ROADMAP.md`, which would keep it from
+  being sent anywhere but Anthropic.
 
 ## GitHub broker
 
