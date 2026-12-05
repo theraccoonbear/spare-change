@@ -161,3 +161,16 @@ notes = """\
 Large backlog. Written in BASIC. Needs close owner involvement before any work \
 beyond triage. Has its own label scheme (tier:*, hygiene, someday); triage must \
 suggest labels from that scheme."""
+
+[[repos]]
+name = "theraccoonbear/spare-change"
+label = "agent-ok"
+mode = "comment"
+max_mode = "comment"
+priority = 2
+notes = """\
+This is the tool's own repository. Triage and comment only. For issues that \
+touch the guard, broker, skills, templates, config or secrets handling, flag \
+the risk in the comment and leave implementation to the owner. Labels in use: \
+bug, enhancement, documentation, question, duplicate, invalid, wontfix, \
+good first issue, help wanted, accessibility (GitHub defaults)."""
