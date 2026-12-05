@@ -281,7 +281,13 @@ def test_issue_edit_limits(extra, fragment):
         (["--reason", "not planned", "-c", " "], False, "needs --comment"),
         (["--reason", "completed", "-c", "done"], False, "only with --reason 'not planned'"),
         (["-c", "done"], False, "only with --reason 'not planned'"),
+        (["--reason", "not planned", "-c", "x", "--attach", "a.png"], False, "not allowed"),
         (["--duplicate-of", "3", "-r", "completed", "-c", "x"], False, "no other --reason"),
+        (["--duplicate-of", "#3", "-r", "duplicate", "-c", "x"], True, ""),
+        (["--duplicate-of", "https://github.com/o/open/issues/3", "-c", "x"], True, ""),
+        (["--duplicate-of", "https://github.com/o/other/issues/3", "-c", "x"], False, "same repo"),
+        (["--duplicate-of", "https://github.com/o/open/pull/3", "-c", "x"], False, "same repo"),
+        (["--reason", "duplicate", "-c", "x"], False, "--duplicate-of N"),
     ],
 )
 def test_issue_close(extra, allowed, fragment):

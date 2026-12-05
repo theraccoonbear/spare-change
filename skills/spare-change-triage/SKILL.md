@@ -125,9 +125,8 @@ At most one triage comment per issue. Re-triage updates it in place.
    body alone; put suggestions in the comment instead.
 7. Closing: only when certain, and always with a comment:
    - a duplicate of another open issue in the same repo:
-     `gh issue close NUMBER -R REPO --reason "not planned" -c "Duplicate of #M."`
-     (this gh version has no `--duplicate-of`; record it with
-     `--closed-as duplicate`);
+     `gh issue close NUMBER -R REPO --duplicate-of M -c "Duplicate of #M."`
+     (record it with `--closed-as duplicate`);
    - not planned: only when the owner's `notes` or an owner comment on the
      issue already says so:
      `gh issue close NUMBER -R REPO --reason "not planned" -c "REASON"`.

@@ -3,6 +3,7 @@
 # Stages:
 #   uv         the uv binary
 #   claude-dl  downloads and verifies the pinned Claude Code binary
+#   gh-dl      downloads and verifies the pinned GitHub CLI (gh)
 #   app-build  installs the spare-change package into a venv from uv.lock
 #   dev        dev tools (pytest, ruff) plus the sources; used by make test/lint
 #   (final)    the runtime image
@@ -25,6 +26,25 @@ RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 
         "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-x64/claude" \
     && echo "${CLAUDE_CODE_SHA256}  /claude" | sha256sum -c - \
     && chmod 755 /claude
+
+# Download stage: fetches the pinned GitHub CLI release tarball and verifies its
+# sha256. The checksum is the linux_amd64.tar.gz line of the release's
+# gh_${GH_VERSION}_checksums.txt:
+# https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt
+# When bumping GH_VERSION, update GH_SHA256 as well. The binary is installed at
+# /usr/bin/gh, the path the guard (guard.REAL) execs.
+FROM ${BASE_IMAGE} AS gh-dl
+ARG GH_VERSION=2.105.0
+ARG GH_SHA256=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+        -o /gh.tar.gz \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \
+    && echo "${GH_SHA256}  /gh.tar.gz" | sha256sum -c - \
+    && tar -xzf /gh.tar.gz -C / \
+    && install -m 755 "/gh_${GH_VERSION}_linux_amd64/bin/gh" /gh
 
 # App build stage: dependencies first (cached while uv.lock is unchanged), then
 # the package itself, non-editable, into /opt/spare-change/venv.
@@ -70,13 +90,14 @@ ARG MNGR_USAGE_VERSION=0.2.1
 ARG MNGR_CLAUDE_VERSION=0.3.1
 ARG MNGR_CLAUDE_USAGE_VERSION=0.2.1
 ARG CLAUDE_CODE_VERSION=2.1.335
+ARG GH_VERSION=2.105.0
 ARG AGENT_UID=1000
 
 COPY --from=uv /uv /uvx /usr/local/bin/
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates curl gh git jq procps rsync tini tmux xxd \
+        bash ca-certificates curl git jq procps rsync tini tmux xxd \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --uid "${AGENT_UID}" --shell /bin/bash agent
@@ -100,6 +121,11 @@ RUN uv tool install "imbue-mngr==${MNGR_VERSION}" \
 COPY --from=claude-dl /claude /opt/claude/claude
 RUN ln -s /opt/claude/claude /usr/local/bin/claude \
     && claude --version | grep -q "^${CLAUDE_CODE_VERSION} "
+
+# GitHub CLI: pinned release binary from the gh-dl stage, at /usr/bin/gh where
+# the guard wrappers exec it. The build fails on a version mismatch.
+COPY --from=gh-dl /gh /usr/bin/gh
+RUN gh --version | grep -q "^gh version ${GH_VERSION} "
 
 # spare-change: the venv from app-build, the CLI on PATH, and the gh/git guard
 # wrappers in /opt/spare-change/bin. The wrappers are put first on PATH for

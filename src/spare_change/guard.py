@@ -458,14 +458,23 @@ def _check(name: str, call: Call, ctx: Context) -> str | None:
         if not comment or not comment.strip():
             return "gh issue close needs --comment saying why"
         reason = (_last(call.flags, "reason") or "").strip().lower()
-        if _last(call.flags, "duplicate-of"):
+        dup = _last(call.flags, "duplicate-of")
+        if dup:
             if reason not in ("", "duplicate"):
                 return "gh issue close --duplicate-of takes no other --reason"
+            m = _TARGET_URL.match(dup.strip())
+            same_repo = bool(
+                m
+                and m.group(3).lower() == "issues"
+                and f"{m.group(1)}/{m.group(2)}".lower() == call.repo.lower()
+            )
+            if not (re.fullmatch(r"#?\d+", dup.strip()) or same_repo):
+                return "gh issue close --duplicate-of must name an issue in the same repo"
             return None
         if reason != "not planned":
             return (
-                "gh issue close is allowed only with --reason 'not planned' (or --duplicate-of);"
-                " closing as completed is the owner's call"
+                "gh issue close is allowed only with --reason 'not planned' or with"
+                " --duplicate-of N; closing as completed is the owner's call"
             )
         return None
     if name == "require_draft":

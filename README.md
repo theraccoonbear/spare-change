@@ -97,7 +97,7 @@ for that mode.
 | Mode | Allows | Fine-grained token permissions |
 | --- | --- | --- |
 | `triage` | Reads only: `gh issue list/view`, `pr list/view`, `repo view/clone`, `label list`, `auth status`, `gh api` GET; git reads, plus clone, fetch, pull, checkout and branch inside `~/workspace`. Reports stay local. | Contents: read, Issues: read, Metadata: read, Pull requests: read |
-| `comment` | On that repo's issues only: `gh issue comment` (no `--edit-last`); editing the agent's own marked triage comment through `gh api -X PATCH .../issues/comments/ID`; `gh issue edit` with `--add-label`, `--remove-label`, `--title`, `--body`; `gh issue close` with a comment and `--reason "not planned"` (or `--duplicate-of` on newer gh); `gh label create` without `--force`. Never on PRs, never the opt-in label. | Issues: read and write (plus the triage permissions) |
+| `comment` | On that repo's issues only: `gh issue comment` (no `--edit-last`); editing the agent's own marked triage comment through `gh api -X PATCH .../issues/comments/ID`; `gh issue edit` with `--add-label`, `--remove-label`, `--title`, `--body`; `gh issue close` with a comment and `--reason "not planned"` or `--duplicate-of N` (same repo); `gh label create` without `--force`. Never on PRs, never the opt-in label. | Issues: read and write (plus the triage permissions) |
 | `draft-pr` | Also: push agent branches (not the default branch, no force, no deletes, no tags); `gh pr create --draft` within `max_open_draft_prs` and `max_new_prs_per_day`; `gh pr edit` and `gh pr comment` on the agent's own draft PRs only. | Contents: read and write, Pull requests: read and write (plus the comment permissions) |
 
 Never allowed in any mode: non-draft PRs, `gh pr ready`, `gh pr merge`
@@ -107,9 +107,11 @@ settings, branch protection or rulesets, `gh api graphql`, releases,
 secrets and workflows.
 
 Closing issues: allowed in comment mode only through `gh issue close` with a
-comment and reason "not planned" (or `--duplicate-of`, which the gh 2.23 in
-the image does not have, so a duplicate is closed as "not planned" with a
-"Duplicate of #N" comment). Closing as completed, and closing or reopening
+comment and either reason "not planned" or `--duplicate-of N` (an issue in the
+same repo; `--reason duplicate` alone is denied so the original is always
+named). The image installs a pinned gh release (`GH_VERSION` in the
+Containerfile, verified against the release's checksums file) at
+`/usr/bin/gh`, the path the guard execs. Closing as completed, and closing or reopening
 through `gh api`, are denied: `gh issue close` is the one path, so the guard
 can insist on a comment and a reason. The skill limits closing further, to
 certain duplicates and issues the owner already marked as not planned.
