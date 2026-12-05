@@ -428,6 +428,8 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make shell` | a login shell in the dispatcher container (wrappers on PATH; no GitHub token) |
 | (none) | `spare-change guard --check [--offline] gh\|git ARGS`: print the guard's verdict for a call without running it (evaluated locally as an unheld agent; the broker is authoritative); `--offline` skips the checks that call GitHub and lists them |
 | (none) | `spare-change broker whoami` / `info`: the identity of this process's capability, and the GitHub token's expiry |
+| `make secrets-import`, `rotate-gh-token`, `rotate-claude-token` | move the tokens from `.env` into podman secrets; replace one and recreate its service (see "Secrets") |
+| `make hooks`, `make leaks` | install the gitleaks pre-commit hook; scan the full history (see "Leak hygiene") |
 | `make test`, `lint`, `fmt` | pytest, ruff check plus ruff format --check, ruff format plus autofix |
 | `make shellcheck` | shellcheck on the shell scripts, including the host recorder |
 
@@ -478,6 +480,17 @@ startup line show which source is used (and the length, never the value).
   injection could therefore read the Claude token. The mitigation is the
   egress allowlist proxy in `docs/ROADMAP.md`, which would keep it from
   being sent anywhere but Anthropic.
+
+### Leak hygiene
+
+- `make hooks` installs `.git/hooks/pre-commit` as a link to
+  `scripts/pre-commit.sh`. It runs gitleaks (`gitleaks git --staged`) on the
+  staged changes and blocks the commit if it finds a secret. It refuses to
+  replace an existing hook.
+- `make leaks` scans the full git history (`gitleaks git`).
+- Both run `scripts/gitleaks.sh`: the gitleaks image pinned by digest
+  (v8.30.1, from docker.io/zricethezav/gitleaks), with `--network=none`, the
+  repo mounted read-only, and findings redacted in the output.
 
 ## GitHub broker
 

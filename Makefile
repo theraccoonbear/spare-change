@@ -7,14 +7,16 @@ BROKER := broker
 EXEC := $(COMPOSE) exec -T $(SVC)
 BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
 SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
-	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh
+	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh \
+	scripts/gitleaks.sh scripts/pre-commit.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
 
 .DEFAULT_GOAL := help
 .PHONY: help setup host-dir build up down restart logs status tick config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post \
-	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token
+	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
+	hooks leaks
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -27,6 +29,12 @@ rotate-gh-token: ## Replace the GitHub token secret (hidden prompt or stdin), re
 
 rotate-claude-token: ## Replace the Claude token secret, recreate the spare-change service
 	CONTAINER="$(CONTAINER)" COMPOSE="$(COMPOSE)" scripts/rotate-secret.sh claude
+
+hooks: ## Install the pre-commit hook (gitleaks on staged changes; refuses to overwrite one)
+	ln -s ../../scripts/pre-commit.sh .git/hooks/pre-commit
+
+leaks: ## Scan the full git history for secrets with gitleaks (no network)
+	CONTAINER="$(CONTAINER)" scripts/gitleaks.sh history
 
 setup: host-dir ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env
