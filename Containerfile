@@ -78,6 +78,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project
 COPY README.md config.toml ./
 COPY src/ src/
+COPY templates/ templates/
 COPY tests/ tests/
 COPY guard/ guard/
 COPY host/ host/
@@ -136,6 +137,8 @@ RUN gh --version | grep -q "^gh version ${GH_VERSION} "
 COPY --from=app-build /opt/spare-change/venv /opt/spare-change/venv
 COPY guard/gh guard/git /opt/spare-change/bin/
 COPY guard/profile.sh /etc/profile.d/spare-change-guard.sh
+# Prompt and report templates (spare_change.templates reads them from here).
+COPY templates/ /opt/spare-change/templates/
 RUN ln -s /opt/spare-change/venv/bin/spare-change /usr/local/bin/spare-change \
     && chmod 755 /opt/spare-change/bin/gh /opt/spare-change/bin/git \
     && printf '\n. /etc/profile.d/spare-change-guard.sh\n' >> /etc/bash.bashrc \

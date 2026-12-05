@@ -1,0 +1,1 @@
+Follow the spare-change-triage skill. Run `spare-change task next`, triage that issue, write the report, run `spare-change task done`, and repeat until `spare-change task next` prints nothing. Write to GitHub only what the skill allows for the task's effective `mode`; in triage mode, nothing. The global ceiling is {mode}.

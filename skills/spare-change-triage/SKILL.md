@@ -79,8 +79,8 @@ For each task from `spare-change task next`:
    files and the code the issue concerns. Use them to judge the affected area,
    how one would reproduce the issue, size and risk. Do not build or run.
 6. Write the report to `report_path` (create the directory if needed). Start
-   from `spare-change task template`, which prints the template for the
-   current issue, and fill in every section. Keep it factual and short.
+   from `spare-change task template` (the text of
+   `templates/triage-report.md`, filled in for the current issue), and fill in every section. Keep it factual and short.
 7. If `may_comment` is true, follow "Posting to GitHub". If it is false and
    `draft_comment` is true, follow "Hold mode". If both are false, write
    nothing to GitHub and no draft.
@@ -122,7 +122,7 @@ not retry or look for another way.
 At most one triage comment per issue. Re-triage updates it in place.
 
 1. Draft the comment in `comment_path`, starting from
-   `spare-change task comment-template`. The first line must be the marker
+   `spare-change task comment-template` (`templates/triage-comment.md`). The first line must be the marker
    exactly as in `comment_marker` (`<!-- spare-change:triage v1 -->`). Keep it
    short: the template's bullet points, a one- or two-sentence summary, and
    questions only if needed. It must say it is an automated triage by the
