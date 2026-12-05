@@ -1,14 +1,20 @@
 """Guard for gh and git: wrappers in /opt/spare-change/bin call
-`spare-change guard gh|git ARGS...`, which checks the effective mode and then
-execs the real binary by absolute path.
+`spare-change guard gh|git ARGS...`, which checks the call and then execs the
+real binary by absolute path.
 
-The rules are data (GH_RULES, GH_NEVER, GIT_RULES). Each allowed operation
-names the lowest mode that permits it and optional checks. Modes are ordered
-triage < comment < draft-pr; the effective mode for a repo is
-min(autonomy.mode, repo.mode), and repos not in the config get triage.
+Modes are ordered triage < comment < draft-pr. The effective mode for a repo
+is min(autonomy.mode, repo.mode); repos not in the config are read-only
+(triage). Reads are allowed for any repo. Every write is resolved to one
+target repo, from -R/--repo, an issue or PR URL argument, GH_REPO, or the
+GitHub remote of the working directory, and is judged by that repo's
+effective mode. A write whose repo cannot be determined is denied.
+
+The rules are data: GH_READ, GH_WRITES, GH_NEVER, API_WRITES, API_NEVER and
+the git tables below. Write commands also have a flag allow list, so an
+unknown flag is denied rather than passed through.
 
 This is a convenience layer, not a sandbox: the agent can call /usr/bin/gh or
-/usr/bin/git directly. The real backstop is the scope of GH_TOKEN.
+/usr/bin/git directly. The token's own permissions are the hard limit.
 """
 
 from __future__ import annotations
@@ -29,6 +35,20 @@ from spare_change.config import Config, ConfigError, load_config, mode_at_least
 REAL = {"gh": "/usr/bin/gh", "git": "/usr/bin/git"}
 DENIED_EXIT = 3
 
+# Hidden marker at the top of the agent's triage comment on an issue. The
+# agent finds an earlier triage by it and edits that comment in place.
+TRIAGE_MARKER = "<!-- spare-change:triage v1 -->"
+TRIAGE_MARKER_PREFIX = "<!-- spare-change:triage v"
+
+# Checks that call GitHub; skipped (and reported) in offline dry evaluation.
+NETWORK_CHECKS = {
+    "is_issue",
+    "open_draft_limit",
+    "daily_pr_limit",
+    "own_draft_pr",
+    "own_triage_comment",
+}
+
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 
@@ -44,13 +64,7 @@ class Verdict:
     reason: str = ""
     mode: str = "triage"
     repo: str | None = None
-
-
-@dataclass(frozen=True)
-class Rule:
-    min_mode: str
-    needs_repo: bool = False
-    checks: tuple[str, ...] = ()
+    skipped: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -60,89 +74,280 @@ class Context:
     workspace: Path = field(default_factory=paths.workspace_dir)
     runner: Runner = default_runner
     today: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y-%m-%d"))
+    env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
+    # False: skip checks that call GitHub (dry evaluation without a token).
+    network: bool = True
 
 
 # --- gh rules ------------------------------------------------------------------
 
-GH_RULES: dict[tuple[str, str | None], Rule] = {
-    # triage: read only
-    ("issue", "list"): Rule("triage"),
-    ("issue", "view"): Rule("triage"),
-    ("repo", "view"): Rule("triage"),
-    ("repo", "clone"): Rule("triage"),
-    ("pr", "list"): Rule("triage"),
-    ("pr", "view"): Rule("triage"),
-    ("label", "list"): Rule("triage"),
-    ("auth", "status"): Rule("triage"),
-    ("api", None): Rule("triage", checks=("api_get_only",)),
-    ("version", None): Rule("triage"),
-    ("--version", None): Rule("triage"),
-    # comment: comments on in-scope issues and PRs
-    ("issue", "comment"): Rule("comment", needs_repo=True),
-    ("pr", "comment"): Rule("comment", needs_repo=True),
-    # draft-pr: draft PRs within limits, edits to own drafts only
-    ("pr", "create"): Rule(
-        "draft-pr",
-        needs_repo=True,
-        checks=("require_draft", "open_draft_limit", "daily_pr_limit"),
-    ),
-    ("pr", "edit"): Rule("draft-pr", needs_repo=True, checks=("own_draft_pr",)),
+# Reads: allowed in every mode, for any repo.
+GH_READ = {
+    ("issue", "list"),
+    ("issue", "view"),
+    ("repo", "view"),
+    ("repo", "clone"),
+    ("pr", "list"),
+    ("pr", "view"),
+    ("label", "list"),
+    ("auth", "status"),
+    ("version", None),
+    ("--version", None),
 }
 
 GH_NEVER: dict[tuple[str, str | None], str] = {
-    ("pr", "merge"): "merging is never allowed; a human decides what merges",
-    ("pr", "ready"): "marking a PR ready for review is never allowed; a human decides",
+    ("pr", "merge"): "merging (including --auto) is never allowed; the owner decides what merges",
+    ("pr", "ready"): "marking a PR ready for review is never allowed; the owner decides",
     ("pr", "close"): "closing PRs is never allowed",
-    ("issue", "close"): "closing issues is never allowed",
     ("issue", "delete"): "deleting issues is never allowed",
+    ("issue", "transfer"): "transferring issues is never allowed",
+    ("label", "delete"): "deleting labels is never allowed",
+    ("label", "edit"): "editing labels is never allowed",
     ("repo", "delete"): "deleting repos is never allowed",
-    ("repo", "edit"): "editing repo settings is never allowed",
+    ("repo", "edit"): "editing repo settings (including auto-merge) is never allowed",
     ("repo", "archive"): "archiving repos is never allowed",
+    ("repo", "rename"): "renaming repos is never allowed",
     ("auth", "token"): "printing tokens is never allowed",
     ("auth", "login"): "changing gh auth is never allowed",
     ("auth", "logout"): "changing gh auth is never allowed",
     ("secret", None): "managing secrets is never allowed",
+    ("variable", None): "managing variables is never allowed",
     ("release", None): "releases are never allowed",
     ("workflow", None): "running or changing workflows is never allowed",
+    ("ruleset", None): "rulesets are the owner's",
 }
 
-_GH_VALUE_FLAGS = {"-R", "--repo", "-X", "--method", "-H", "--header", "-q", "--jq"}
-_GH_VALUE_FLAGS |= {"-t", "--template", "--cache", "-p", "--preview", "--hostname"}
-_API_BODY_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 
-
-def _flag_value(args: list[str], short: str | None, long: str) -> str | None:
-    for i, tok in enumerate(args):
-        if tok == long or (short and tok == short):
-            return args[i + 1] if i + 1 < len(args) else ""
-        if tok.startswith(long + "="):
-            return tok.split("=", 1)[1]
-        if short and tok.startswith(short) and len(tok) > len(short) and not tok.startswith("--"):
-            return tok[len(short) :]
-    return None
-
-
-def _gh_positionals(args: list[str]) -> list[str]:
-    out, skip = [], False
-    for tok in args:
-        if skip:
-            skip = False
-            continue
-        if tok in _GH_VALUE_FLAGS:
-            skip = True
-            continue
-        if tok.startswith("-"):
-            continue
-        out.append(tok)
+def _flags(*specs: tuple[str, str, bool]) -> dict[str, tuple[str, bool]]:
+    """(short, long, takes_value) -> {spelling: (canonical, takes_value)}."""
+    out: dict[str, tuple[str, bool]] = {}
+    for short, long, takes in specs:
+        canon = long.lstrip("-")
+        out[long] = (canon, takes)
+        if short:
+            out[short] = (canon, takes)
     return out
 
 
+_REPO_F = ("-R", "--repo", True)
+_BODY_F = (("-b", "--body", True), ("-F", "--body-file", True))
+_TITLE_F = ("-t", "--title", True)
+_LABEL_F = (("", "--add-label", True), ("", "--remove-label", True))
+
+
+@dataclass(frozen=True)
+class WriteSpec:
+    min_mode: str
+    flags: dict[str, tuple[str, bool]]
+    # issue: issue numbers or URLs (one, or several with many=True)
+    # pr: one PR number or URL; pr?: optional (gh uses the current branch)
+    # name: exactly one name (labels); none: no positional arguments
+    target: str
+    checks: tuple[str, ...] = ()
+    many: bool = False
+
+
+GH_WRITES: dict[tuple[str, str], WriteSpec] = {
+    # comment mode: the repo's issues only
+    ("issue", "comment"): WriteSpec(
+        "comment", _flags(*_BODY_F, _REPO_F), "issue", checks=("is_issue",)
+    ),
+    ("issue", "edit"): WriteSpec(
+        "comment",
+        _flags(*_LABEL_F, _TITLE_F, *_BODY_F, _REPO_F),
+        "issue",
+        checks=("is_issue", "opt_in_label"),
+        many=True,
+    ),
+    ("issue", "close"): WriteSpec(
+        "comment",
+        _flags(
+            ("-c", "--comment", True),
+            ("-r", "--reason", True),
+            ("", "--duplicate-of", True),
+            _REPO_F,
+        ),
+        "issue",
+        checks=("is_issue", "close_reason"),
+    ),
+    ("label", "create"): WriteSpec(
+        "comment",
+        _flags(("-c", "--color", True), ("-d", "--description", True), _REPO_F),
+        "name",
+        checks=("opt_in_label",),
+    ),
+    # draft-pr mode: own draft PRs only
+    ("pr", "comment"): WriteSpec(
+        "draft-pr", _flags(*_BODY_F, _REPO_F), "pr", checks=("own_draft_pr",)
+    ),
+    ("pr", "edit"): WriteSpec(
+        "draft-pr",
+        _flags(_TITLE_F, *_BODY_F, *_LABEL_F, ("-B", "--base", True), _REPO_F),
+        "pr?",
+        checks=("own_draft_pr",),
+    ),
+    ("pr", "create"): WriteSpec(
+        "draft-pr",
+        _flags(
+            _TITLE_F,
+            *_BODY_F,
+            ("-B", "--base", True),
+            ("-H", "--head", True),
+            ("-d", "--draft", False),
+            ("-f", "--fill", False),
+            ("-l", "--label", True),
+            ("-T", "--template", True),
+            ("", "--no-maintainer-edit", False),
+            ("", "--dry-run", False),
+            _REPO_F,
+        ),
+        "none",
+        checks=("require_draft", "open_draft_limit", "daily_pr_limit"),
+    ),
+}
+
+# gh api: every non-GET call must match API_WRITES; API_NEVER only gives a
+# clearer message for the most important denials. Paths are normalized
+# (no leading slash, host or query) and matched case-insensitively.
+_R = r"repos/(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+)"
+
+API_NEVER: list[tuple[re.Pattern, str]] = [
+    (re.compile(rf"^{_R}/pulls/\d+/merge$", re.I), "merging is never allowed"),
+    (re.compile(rf"^{_R}/merges$", re.I), "merging is never allowed"),
+    (
+        re.compile(rf"^{_R}/branches/.+/protection", re.I),
+        "changing branch protection is never allowed",
+    ),
+    (re.compile(rf"^{_R}/rulesets", re.I), "changing rulesets is never allowed"),
+    (
+        re.compile(rf"^{_R}/git/refs", re.I),
+        "changing refs (including deleting branches) is never allowed",
+    ),
+    (re.compile(rf"^{_R}/contents/", re.I), "writing files through the API is never allowed"),
+    (
+        re.compile(rf"^{_R}/?$", re.I),
+        "changing or deleting repos (including auto-merge settings) is never allowed",
+    ),
+]
+
+
+@dataclass(frozen=True)
+class ApiWrite:
+    method: str
+    pattern: re.Pattern
+    min_mode: str
+    action: str
+    checks: tuple[str, ...] = ()
+
+
+API_WRITES: list[ApiWrite] = [
+    ApiWrite(
+        "POST",
+        re.compile(rf"^{_R}/issues/(?P<number>\d+)/comments$", re.I),
+        "comment",
+        "comment on an issue",
+        ("is_issue",),
+    ),
+    ApiWrite(
+        "PATCH",
+        re.compile(rf"^{_R}/issues/comments/(?P<comment>\d+)$", re.I),
+        "comment",
+        "update the agent's own triage comment",
+        ("own_triage_comment", "body_has_marker"),
+    ),
+]
+
+_API_FLAGS = _flags(
+    ("-X", "--method", True),
+    ("-H", "--header", True),
+    ("-f", "--raw-field", True),
+    ("-F", "--field", True),
+    ("", "--input", True),
+    ("-q", "--jq", True),
+    ("-t", "--template", True),
+    ("", "--cache", True),
+    ("-p", "--preview", True),
+    ("", "--hostname", True),
+)
+
+
+def _parse_flags(
+    args: list[str], spec: dict[str, tuple[str, bool]], strict: bool = True
+) -> tuple[dict[str, list[str]], list[str], str | None]:
+    """Split args into {canonical flag: [values]} and positionals.
+
+    strict: an unknown flag is an error. Otherwise it is taken as boolean.
+    """
+    flags: dict[str, list[str]] = {}
+    pos: list[str] = []
+    i = 0
+    only_pos = False
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if only_pos or tok == "-" or not tok.startswith("-"):
+            pos.append(tok)
+            continue
+        if tok == "--":
+            only_pos = True
+            continue
+        if tok.startswith("--"):
+            name, eq, val = tok.partition("=")
+            attached = bool(eq)
+        else:
+            name, val = tok[:2], tok[2:]
+            attached = bool(val)
+        known = spec.get(name)
+        if known is None:
+            if strict:
+                return flags, pos, f"flag {name} is not allowed here"
+            flags.setdefault(name.lstrip("-"), []).append(val if attached else "true")
+            continue
+        canon, takes = known
+        if takes:
+            if not attached:
+                if i >= len(args):
+                    return flags, pos, f"{name} needs a value"
+                val = args[i]
+                i += 1
+            flags.setdefault(canon, []).append(val)
+        else:
+            if attached and not tok.startswith("--"):
+                return flags, pos, f"combined short flags ({tok}) are not allowed"
+            flags.setdefault(canon, []).append(val if attached else "true")
+    return flags, pos, None
+
+
+def _last(flags: dict[str, list[str]], name: str) -> str | None:
+    values = flags.get(name)
+    return values[-1] if values else None
+
+
 _REMOTE = re.compile(r"github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+_TARGET_URL = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)"
+    r"(?:[/?#].*)?$",
+    re.I,
+)
+_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def repo_from_url(url: str) -> str | None:
     m = _REMOTE.search(url.strip())
     return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def normalize_repo(value: str) -> str | None:
+    """OWNER/REPO from OWNER/REPO, github.com/OWNER/REPO or a github.com URL."""
+    v = re.sub(r"^https?://", "", value.strip()).removesuffix(".git").strip("/")
+    parts = v.split("/")
+    if len(parts) == 3:
+        if parts[0].lower() not in ("github.com", "www.github.com"):
+            return None
+        parts = parts[1:]
+    if len(parts) != 2 or not all(_NAME.match(p) for p in parts):
+        return None
+    return "/".join(parts)
 
 
 def _origin_repo(ctx: Context, cwd: Path, remote: str = "origin") -> str | None:
@@ -152,60 +357,129 @@ def _origin_repo(ctx: Context, cwd: Path, remote: str = "origin") -> str | None:
     return repo_from_url(proc.stdout)
 
 
-def _gh_repo(args: list[str], ctx: Context) -> str | None:
-    repo = _flag_value(args, "-R", "--repo")
-    if repo:
-        return repo.removeprefix("https://github.com/").strip("/")
-    return _origin_repo(ctx, ctx.cwd)
+def _cwd_repo(ctx: Context) -> str | None:
+    """The one GitHub repo the working directory's remotes point to, or None
+    when there is none or more than one (gh might pick either)."""
+    proc = ctx.runner([REAL["git"], "-C", str(ctx.cwd), "remote", "-v"])
+    if proc.returncode != 0:
+        return None
+    found: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            repo = repo_from_url(parts[1])
+            if repo:
+                found[repo.lower()] = repo
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
-def _gh_json(ctx: Context, argv: list[str]) -> list:
+def _default_repo(ctx: Context) -> tuple[str | None, str | None]:
+    """Repo gh would use without -R: GH_REPO, else the working directory."""
+    env_repo = ctx.env.get("GH_REPO")
+    if env_repo:
+        repo = normalize_repo(env_repo)
+        return (repo, None) if repo else (None, f"cannot read GH_REPO '{env_repo}'")
+    return _cwd_repo(ctx), None
+
+
+def _gh_json(ctx: Context, argv: list[str]):
     proc = ctx.runner([REAL["gh"], *argv])
     if proc.returncode != 0:
         raise RuntimeError(f"gh {' '.join(argv[:2])} failed: {proc.stderr.strip()[:160]}")
     try:
-        return json.loads(proc.stdout or "[]")
+        return json.loads(proc.stdout or "null")
     except ValueError:
         raise RuntimeError(f"gh {' '.join(argv[:2])} returned bad JSON") from None
 
 
-def _check(name: str, args: list[str], ctx: Context, repo: str | None) -> str | None:
+def _login(ctx: Context) -> str:
+    proc = ctx.runner([REAL["gh"], "api", "user", "--jq", ".login"])
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+@dataclass
+class Call:
+    """A parsed write: what the checks look at."""
+
+    label: str
+    flags: dict[str, list[str]]
+    pos: list[str]
+    repo: str
+    numbers: list[int]
+    args: list[str]
+
+
+def _label_values(flags: dict[str, list[str]], *names: str) -> list[str]:
+    out = []
+    for name in names:
+        for value in flags.get(name, []):
+            out += [v.strip() for v in value.split(",") if v.strip()]
+    return out
+
+
+def _field_value(ctx: Context, raw: str, from_file: bool) -> str | None:
+    """Value of one -f/-F field; -F reads @FILE. None when unreadable."""
+    if from_file and raw.startswith("@"):
+        if raw == "@-":
+            return None
+        try:
+            with open(ctx.cwd / raw[1:], encoding="utf-8", errors="replace") as fh:
+                return fh.read(1_000_000)
+        except OSError:
+            return None
+    return raw
+
+
+def _check(name: str, call: Call, ctx: Context) -> str | None:
     """Return a denial reason, or None when the check passes."""
-    if name == "api_get_only":
-        pos = _gh_positionals(args[1:])
-        if pos and pos[0] == "graphql":
-            return "gh api graphql is not allowed (it can mutate); use REST GET endpoints"
-        method = _flag_value(args, "-X", "--method")
-        if method is not None and method.upper() != "GET":
-            return f"gh api with method {method.upper()} is not allowed; only GET"
-        for tok in args:
-            if tok in _API_BODY_FLAGS or any(tok.startswith(f + "=") for f in _API_BODY_FLAGS):
-                return "gh api with request fields is not allowed (it implies POST); only GET"
+    cfg, repo = ctx.cfg, call.repo
+    if name == "is_issue":
+        for n in call.numbers:
+            try:
+                data = _gh_json(ctx, ["api", f"repos/{repo}/issues/{n}"])
+            except RuntimeError as exc:
+                return f"cannot confirm that {repo}#{n} is an issue ({exc})"
+            if not isinstance(data, dict) or "number" not in data:
+                return f"cannot confirm that {repo}#{n} is an issue"
+            if data.get("pull_request"):
+                return f"{repo}#{n} is a pull request; comment mode covers issues only"
+        return None
+    if name == "opt_in_label":
+        rc = cfg.repo(repo)
+        optin = (rc.label if rc else "agent-ok").lower()
+        names = _label_values(call.flags, "add-label", "remove-label")
+        if call.label == "gh label create":
+            names = call.pos[:1]
+        if any(n.lower() == optin for n in names):
+            return f"the opt-in label '{optin}' is the owner's to add or remove"
+        return None
+    if name == "close_reason":
+        comment = _last(call.flags, "comment")
+        if not comment or not comment.strip():
+            return "gh issue close needs --comment saying why"
+        reason = (_last(call.flags, "reason") or "").strip().lower()
+        if _last(call.flags, "duplicate-of"):
+            if reason not in ("", "duplicate"):
+                return "gh issue close --duplicate-of takes no other --reason"
+            return None
+        if reason != "not planned":
+            return (
+                "gh issue close is allowed only with --reason 'not planned' (or --duplicate-of);"
+                " closing as completed is the owner's call"
+            )
         return None
     if name == "require_draft":
-        if "--draft" in args or "-d" in args:
+        value = _last(call.flags, "draft")
+        if value is not None and value.lower() not in ("false", "0"):
             return None
         return "gh pr create requires --draft"
     if name == "open_draft_limit":
-        limit = ctx.cfg.autonomy.max_open_draft_prs
+        limit = cfg.autonomy.max_open_draft_prs
         try:
             count = 0
-            for r in ctx.cfg.repos:
-                prs = _gh_json(
-                    ctx,
-                    [
-                        "pr",
-                        "list",
-                        "-R",
-                        r.name,
-                        "--author",
-                        "@me",
-                        "--state",
-                        "open",
-                        "--json",
-                        "number,isDraft",
-                    ],
-                )
+            for r in cfg.repos:
+                argv = ["pr", "list", "-R", r.name, "--author", "@me", "--state", "open"]
+                prs = _gh_json(ctx, [*argv, "--json", "number,isDraft"]) or []
                 count += sum(1 for p in prs if p.get("isDraft"))
         except RuntimeError as exc:
             return f"cannot count open draft PRs: {exc}"
@@ -213,56 +487,226 @@ def _check(name: str, args: list[str], ctx: Context, repo: str | None) -> str | 
             return f"{count} open draft PRs already (max_open_draft_prs = {limit})"
         return None
     if name == "daily_pr_limit":
-        limit = ctx.cfg.autonomy.max_new_prs_per_day
+        limit = cfg.autonomy.max_new_prs_per_day
         try:
             count = 0
-            for r in ctx.cfg.repos:
-                prs = _gh_json(
-                    ctx,
-                    [
-                        "pr",
-                        "list",
-                        "-R",
-                        r.name,
-                        "--author",
-                        "@me",
-                        "--state",
-                        "all",
-                        "--search",
-                        f"created:>={ctx.today}",
-                        "--json",
-                        "number",
-                    ],
-                )
-                count += len(prs)
+            for r in cfg.repos:
+                argv = ["pr", "list", "-R", r.name, "--author", "@me", "--state", "all"]
+                argv += ["--search", f"created:>={ctx.today}", "--json", "number"]
+                count += len(_gh_json(ctx, argv) or [])
         except RuntimeError as exc:
             return f"cannot count today's PRs: {exc}"
         if count >= limit:
             return f"{count} PRs opened today already (max_new_prs_per_day = {limit})"
         return None
     if name == "own_draft_pr":
-        pos = _gh_positionals(args[2:])
-        ref = pos[0] if pos else ""
+        ref = str(call.numbers[0]) if call.numbers else ""
+        argv = ["pr", "view", *([ref] if ref else []), "--json", "author,isDraft", "-R", repo]
         try:
-            argv = ["pr", "view", *([ref] if ref else []), "--json", "author,isDraft"]
-            if repo:
-                argv += ["-R", repo]
-            proc = ctx.runner([REAL["gh"], *argv])
-            pr = json.loads(proc.stdout) if proc.returncode == 0 else None
-            user = ctx.runner([REAL["gh"], "api", "user", "--jq", ".login"])
-            login = user.stdout.strip() if user.returncode == 0 else ""
-        except ValueError:
-            pr, login = None, ""
+            pr = _gh_json(ctx, argv)
+        except RuntimeError:
+            pr = None
+        login = _login(ctx)
         if not pr or not login:
             return "cannot confirm the PR is an own draft"
         if not pr.get("isDraft") or (pr.get("author") or {}).get("login") != login:
-            return "only own draft PRs may be edited"
+            return "only the agent's own draft PRs may be edited or commented on"
+        return None
+    if name == "own_triage_comment":
+        cid = call.numbers[0]
+        try:
+            data = _gh_json(ctx, ["api", f"repos/{repo}/issues/comments/{cid}"])
+        except RuntimeError as exc:
+            return f"cannot read comment {cid} ({exc})"
+        login = _login(ctx)
+        data = data if isinstance(data, dict) else {}
+        if (
+            not login
+            or (data.get("user") or {}).get("login") != login
+            or TRIAGE_MARKER_PREFIX not in (data.get("body") or "")
+            or "/issues/" not in (data.get("html_url") or "")
+        ):
+            return (
+                "only the agent's own triage comment (with the spare-change marker) may be edited"
+            )
+        return None
+    if name == "body_has_marker":
+        if call.flags.get("input"):
+            return "use -F body=@FILE (not --input) so the guard can check the body"
+        bodies = []
+        for flag, from_file in (("raw-field", False), ("field", True)):
+            for kv in call.flags.get(flag, []):
+                key, _, raw = kv.partition("=")
+                if key == "body":
+                    bodies.append(_field_value(ctx, raw, from_file))
+        if not bodies:
+            return "the update needs a body field (-F body=@FILE)"
+        if any(b is None or TRIAGE_MARKER_PREFIX not in b for b in bodies):
+            return "the updated comment must keep the spare-change triage marker"
         return None
     return f"unknown check {name}"
 
 
-def check_gh(args: list[str], ctx: Context) -> Verdict:
+def _run_checks(checks: tuple[str, ...], call: Call, ctx: Context, mode: str) -> Verdict:
+    skipped = []
+    for name in checks:
+        if name in NETWORK_CHECKS and not ctx.network:
+            skipped.append(name)
+            continue
+        reason = _check(name, call, ctx)
+        if reason:
+            return Verdict(False, reason, mode, call.repo, skipped)
+    return Verdict(True, "allowed", mode, call.repo, skipped)
+
+
+def _mode_denial(label: str, need: str, repo: str, ctx: Context) -> Verdict | None:
     cfg = ctx.cfg
+    listed = cfg.repo(repo)
+    mode = cfg.effective_mode(repo)
+    if mode_at_least(mode, need):
+        return None
+    where = f"effective mode for {repo} is {mode}"
+    if listed is None:
+        where += " (not in config: read-only)"
+    return Verdict(False, f"{label} needs mode {need}; {where}", mode, repo)
+
+
+def _resolve_targets(
+    spec: WriteSpec, label: str, flags: dict[str, list[str]], pos: list[str], ctx: Context
+) -> tuple[str | None, list[int], str | None]:
+    """(repo, issue or PR numbers, denial reason)."""
+    explicit = None
+    raw = _last(flags, "repo")
+    if raw is not None:
+        explicit = normalize_repo(raw)
+        if explicit is None:
+            return None, [], f"cannot read repo '{raw}'; use OWNER/REPO on github.com"
+    numbers: list[int] = []
+    url_repos: dict[str, str] = {}
+    if spec.target in ("issue", "pr", "pr?"):
+        noun = "an issue" if spec.target == "issue" else "a PR"
+        if not pos and spec.target != "pr?":
+            return None, [], f"{label} needs {noun} number or URL"
+        if len(pos) > 1 and not spec.many:
+            return None, [], f"{label} takes one target at a time"
+        for p in pos:
+            m = _TARGET_URL.match(p)
+            if m:
+                kind = "issue" if m.group(3).lower() == "issues" else "pr"
+                if (spec.target == "issue") != (kind == "issue"):
+                    what = "a pull request" if kind == "pr" else "an issue"
+                    return None, [], f"{p} is {what}; {label} needs {noun}"
+                url_repos[f"{m.group(1)}/{m.group(2)}".lower()] = f"{m.group(1)}/{m.group(2)}"
+                numbers.append(int(m.group(4)))
+            elif re.fullmatch(r"#?\d+", p):
+                numbers.append(int(p.lstrip("#")))
+            else:
+                return None, [], f"{label}: cannot read target '{p}'; use a number or URL"
+    elif spec.target == "name":
+        if len(pos) != 1:
+            return None, [], f"{label} needs exactly one name"
+    elif pos:
+        return None, [], f"{label} takes no positional arguments"
+    if len(url_repos) > 1:
+        return None, [], f"{label}: targets are in more than one repo"
+    url_repo = next(iter(url_repos.values()), None)
+    if url_repo and explicit and url_repo.lower() != explicit.lower():
+        return None, [], f"{label}: the URL is in {url_repo} but --repo says {explicit}"
+    repo = url_repo or explicit
+    if repo is None:
+        repo, err = _default_repo(ctx)
+        if err:
+            return None, [], err
+    if repo is None:
+        return None, [], f"{label}: cannot determine the target repo; pass -R OWNER/REPO"
+    return repo, numbers, None
+
+
+def _check_gh_write(cmd: str, sub: str, spec: WriteSpec, args: list[str], ctx: Context) -> Verdict:
+    label = f"gh {cmd} {sub}"
+    cfg = ctx.cfg
+    if not mode_at_least(cfg.autonomy.mode, spec.min_mode):
+        return Verdict(
+            False, f"{label} needs mode {spec.min_mode}; autonomy.mode is {cfg.autonomy.mode}"
+        )
+    flags, pos, err = _parse_flags(args[2:], spec.flags)
+    if err:
+        return Verdict(False, f"{label}: {err}")
+    repo, numbers, err = _resolve_targets(spec, label, flags, pos, ctx)
+    if err or repo is None:
+        return Verdict(False, err or f"{label}: no repo")
+    listed = cfg.repo(repo)
+    repo = listed.name if listed else repo
+    denial = _mode_denial(label, spec.min_mode, repo, ctx)
+    if denial:
+        return denial
+    call = Call(label, flags, pos, repo, numbers, args)
+    return _run_checks(spec.checks, call, ctx, cfg.effective_mode(repo))
+
+
+def _api_path(raw: str) -> str | None:
+    """Normalize an endpoint; None for a host other than api.github.com."""
+    path = raw.strip()
+    if re.match(r"^https?://", path, re.I):
+        m = re.match(r"^https?://api\.github\.com/(.*)$", path, re.I)
+        if not m:
+            return None
+        path = m.group(1)
+    return path.split("?", 1)[0].split("#", 1)[0].strip("/")
+
+
+def _check_api(args: list[str], ctx: Context) -> Verdict:
+    flags, pos, err = _parse_flags(args[1:], _API_FLAGS, strict=False)
+    if err:
+        return Verdict(False, f"gh api: {err}")
+    if not pos:
+        return Verdict(False, "gh api needs an endpoint")
+    path = _api_path(pos[0])
+    if path is not None and path.split("/")[0].lower() == "graphql":
+        return Verdict(
+            False, "gh api graphql is not allowed (it can merge or enable auto-merge); use REST"
+        )
+    if any("method-override" in h.lower() for h in flags.get("header", [])):
+        return Verdict(False, "gh api with a method override header is not allowed")
+    body = any(flags.get(f) for f in ("raw-field", "field", "input"))
+    method = (_last(flags, "method") or ("POST" if body else "GET")).upper()
+    if method == "GET":
+        return Verdict(True, "read")
+    host = _last(flags, "hostname")
+    if path is None or (host and host.lower() != "github.com"):
+        return Verdict(False, f"gh api {method}: only api.github.com is allowed for writes")
+    if "%" in path or any(seg in (".", "..") for seg in path.split("/")):
+        return Verdict(False, f"gh api {method}: encoded or relative path segments are not allowed")
+    if "{owner}" in path or "{repo}" in path:
+        default, err = _default_repo(ctx)
+        if default is None:
+            return Verdict(
+                False, err or f"gh api {method} {path}: cannot determine the repo for {{owner}}"
+            )
+        owner, name = default.split("/")
+        path = path.replace("{owner}", owner).replace("{repo}", name)
+    for pattern, message in API_NEVER:
+        if pattern.match(path):
+            return Verdict(False, f"gh api {method} {path}: {message}")
+    for rule in API_WRITES:
+        m = rule.pattern.match(path)
+        if rule.method != method or not m:
+            continue
+        repo = f"{m.group('owner')}/{m.group('name')}"
+        listed = ctx.cfg.repo(repo)
+        repo = listed.name if listed else repo
+        label = f"gh api {method} ({rule.action})"
+        denial = _mode_denial(label, rule.min_mode, repo, ctx)
+        if denial:
+            return denial
+        groups = m.groupdict()
+        number = groups.get("number") or groups.get("comment")
+        call = Call(label, flags, pos, repo, [int(number)] if number else [], args)
+        return _run_checks(rule.checks, call, ctx, ctx.cfg.effective_mode(repo))
+    return Verdict(False, f"gh api {method} {path} is not on the allow list for writes")
+
+
+def check_gh(args: list[str], ctx: Context) -> Verdict:
     if not args or args[0] in ("help", "--help", "-h"):
         return Verdict(True, "help")
     cmd = args[0]
@@ -270,33 +714,14 @@ def check_gh(args: list[str], ctx: Context) -> Verdict:
     for key in ((cmd, sub), (cmd, None)):
         if key in GH_NEVER:
             return Verdict(False, GH_NEVER[key])
-    rule = GH_RULES.get((cmd, sub)) or GH_RULES.get((cmd, None))
-    label = f"gh {cmd}{' ' + sub if sub else ''}"
-    if rule is None:
-        return Verdict(False, f"{label} is not on the allow list")
-    repo = None
-    mode = "triage"
-    if not mode_at_least(cfg.autonomy.mode, rule.min_mode):
-        return Verdict(
-            False, f"{label} needs mode {rule.min_mode}; autonomy.mode is {cfg.autonomy.mode}"
-        )
-    if rule.needs_repo or rule.min_mode != "triage":
-        repo = _gh_repo(args, ctx)
-        if repo is None:
-            return Verdict(False, f"{label} needs a known repo (-R OWNER/REPO)")
-        mode = cfg.effective_mode(repo)
-        if not mode_at_least(mode, rule.min_mode):
-            return Verdict(
-                False,
-                f"{label} needs mode {rule.min_mode}; effective mode for {repo} is {mode}",
-                mode,
-                repo,
-            )
-    for name in rule.checks:
-        reason = _check(name, args, ctx, repo)
-        if reason:
-            return Verdict(False, reason, mode, repo)
-    return Verdict(True, "allowed", mode, repo)
+    if cmd == "api":
+        return _check_api(args, ctx)
+    if (cmd, sub) in GH_READ or (cmd, None) in GH_READ:
+        return Verdict(True, "read")
+    spec = GH_WRITES.get((cmd, sub or ""))
+    if spec is not None and sub:
+        return _check_gh_write(cmd, sub, spec, args, ctx)
+    return Verdict(False, f"gh {cmd}{' ' + sub if sub else ''} is not on the allow list")
 
 
 # --- git rules -----------------------------------------------------------------
@@ -449,7 +874,10 @@ def _check_push(rest: list[str], cwd: Path, ctx: Context) -> Verdict:
     src, sep, dst = refspec.partition(":")
     if sep and not src:
         return Verdict(False, "deleting remote branches is never allowed")
-    dst = (dst or src).removeprefix("refs/heads/")
+    dst = dst or src
+    if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
+        return Verdict(False, f"git push may only update branches, not {dst}")
+    dst = dst.removeprefix("refs/heads/")
     repo = _origin_repo(ctx, cwd, remote)
     if repo is None:
         return Verdict(False, f"cannot tell which GitHub repo remote '{remote}' is")
@@ -533,6 +961,31 @@ def evaluate(tool: str, args: list[str], ctx: Context) -> Verdict:
     return Verdict(False, f"unknown tool {tool}")
 
 
+def check_only(tool: str, args: list[str], offline: bool = False) -> int:
+    """Dry evaluation: print the verdict, run nothing, log nothing.
+
+    offline skips the checks that call GitHub and lists them as skipped.
+    """
+    if tool not in REAL:
+        print(f"spare-change guard: unknown tool {tool}", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config()
+    except ConfigError as exc:
+        print(f"DENIED  config unavailable ({exc})".replace("\n", " "))
+        return DENIED_EXIT
+    try:
+        verdict = evaluate(tool, args, Context(cfg=cfg, network=not offline))
+    except Exception as exc:
+        verdict = Verdict(False, f"guard error, failing closed: {type(exc).__name__}: {exc}")
+    shown = events.redact(" ".join([tool, *args]))
+    word = "ALLOWED" if verdict.allowed else "DENIED "
+    where = f"repo={verdict.repo or '-'} mode={verdict.mode if verdict.repo else '-'}"
+    extra = f" (skipped offline: {', '.join(verdict.skipped)})" if verdict.skipped else ""
+    print(f"{word} {shown}  [{where}]  {verdict.reason}{extra}")
+    return 0 if verdict.allowed else DENIED_EXIT
+
+
 def run_guard(tool: str, args: list[str]) -> int:
     if tool not in REAL:
         print(f"spare-change guard: unknown tool {tool}", file=sys.stderr)
@@ -547,7 +1000,7 @@ def run_guard(tool: str, args: list[str]) -> int:
     except Exception as exc:  # fail closed on any parsing surprise
         verdict = Verdict(False, f"guard error, failing closed: {type(exc).__name__}: {exc}")
     if not verdict.allowed:
-        return _deny(tool, args, verdict, cfg.autonomy.mode)
+        return _deny(tool, args, verdict, verdict.mode if verdict.repo else cfg.autonomy.mode)
     real = REAL[tool]
     try:
         os.execv(real, [tool, *args])

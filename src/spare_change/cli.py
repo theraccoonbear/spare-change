@@ -173,7 +173,11 @@ def build_parser() -> argparse.ArgumentParser:
     asub.add_parser("attach", help="attach to the agent's tmux session")
     a.set_defaults(func=cmd_agent)
 
-    g = sub.add_parser("guard", help="check a gh or git call, then exec the real binary")
+    g = sub.add_parser(
+        "guard",
+        help="check a gh or git call, then exec the real binary;"
+        " `guard --check [--offline] gh|git ARGS` only prints the verdict",
+    )
     g.add_argument("tool", choices=sorted(guard.REAL))
     g.add_argument("args", nargs=argparse.REMAINDER)
     g.set_defaults(func=lambda a: guard.run_guard(a.tool, a.args))
@@ -185,6 +189,11 @@ def main(argv: list[str] | None = None) -> int:
     # Guard calls bypass argparse so that gh/git flags pass through untouched.
     if len(argv) >= 2 and argv[0] == "guard" and argv[1] in guard.REAL:
         return guard.run_guard(argv[1], argv[2:])
+    if len(argv) >= 3 and argv[0] == "guard" and argv[1] == "--check":
+        offline = argv[2] == "--offline"
+        rest = argv[3:] if offline else argv[2:]
+        if rest and rest[0] in guard.REAL:
+            return guard.check_only(rest[0], rest[1:], offline=offline)
     args = build_parser().parse_args(argv)
     return args.func(args)
 

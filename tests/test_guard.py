@@ -20,10 +20,23 @@ REPOS = [
 class FakeRunner:
     """Answers the guard's own gh/git queries."""
 
-    def __init__(self, remote="https://github.com/o/drafty.git", head="origin/main", prs=None):
+    def __init__(
+        self,
+        remote="https://github.com/o/drafty.git",
+        head="origin/main",
+        prs=None,
+        pull_numbers=(),
+        comments=None,
+        remotes=None,
+        login="me",
+    ):
         self.remote = remote
         self.head = head
         self.prs = prs or {}
+        self.pull_numbers = set(pull_numbers)
+        self.comments = comments or {}
+        self.remotes = remotes
+        self.login = login
         self.calls: list[list[str]] = []
 
     def __call__(self, argv):
@@ -31,6 +44,20 @@ class FakeRunner:
         out, rc = "", 0
         if argv[0] == guard.REAL["git"] and "get-url" in argv:
             out, rc = (self.remote, 0) if self.remote else ("", 2)
+        elif argv[0] == guard.REAL["git"] and argv[-2:] == ["remote", "-v"]:
+            remotes = self.remotes if self.remotes is not None else [("origin", self.remote)]
+            remotes = [(n, u) for n, u in remotes if u]
+            out = "".join(f"{n}\t{u} (fetch)\n{n}\t{u} (push)\n" for n, u in remotes)
+            rc = 0 if self.remote is not None or self.remotes is not None else 128
+        elif argv[0] == guard.REAL["gh"] and argv[1] == "api" and "/comments/" in argv[2]:
+            cid = int(argv[2].rsplit("/", 1)[1])
+            out, rc = (json.dumps(self.comments[cid]), 0) if cid in self.comments else ("", 1)
+        elif argv[0] == guard.REAL["gh"] and argv[1] == "api" and "/issues/" in argv[2]:
+            n = int(argv[2].rsplit("/", 1)[1])
+            data = {"number": n}
+            if n in self.pull_numbers:
+                data["pull_request"] = {"url": "x"}
+            out = json.dumps(data)
         elif argv[0] == guard.REAL["git"] and "symbolic-ref" in argv:
             out, rc = (self.head, 0) if self.head else ("", 1)
         elif argv[0] == guard.REAL["gh"] and argv[1:3] == ["pr", "list"]:
@@ -40,16 +67,13 @@ class FakeRunner:
         elif argv[0] == guard.REAL["gh"] and argv[1:3] == ["pr", "view"]:
             out = json.dumps(self.prs.get("view", {}))
         elif argv[0] == guard.REAL["gh"] and argv[1:3] == ["api", "user"]:
-            out = "me\n"
+            out = f"{self.login}\n"
         return subprocess.CompletedProcess(argv, rc, out, "")
 
 
-def ctx(mode="triage", tmp_path=None, cwd=None, runner=None, repos=None):
-    if mode == "triage":
-        repos = repos or REPOS
-    else:
-        repos = repos or [r for r in REPOS if r["name"] != "o/triage-only"]
-    cfg = parse_config({"autonomy": {"mode": mode}, "repos": repos})
+def ctx(mode="triage", tmp_path=None, cwd=None, runner=None, repos=None, env=None, cfg=None):
+    repos = repos or REPOS
+    cfg = cfg or parse_config({"autonomy": {"mode": mode}, "repos": repos})
     ws = (tmp_path or Path("/nonexistent")) / "workspace"
     return Context(
         cfg=cfg,
@@ -57,6 +81,7 @@ def ctx(mode="triage", tmp_path=None, cwd=None, runner=None, repos=None):
         workspace=ws,
         runner=runner or FakeRunner(),
         today="2026-12-04",
+        env=env or {},
     )
 
 
@@ -79,14 +104,17 @@ TRIAGE_GH_DENIED = [
     ("pr create --title x --body y", "needs mode draft-pr"),
     ("pr create --draft --title x --body y -R o/drafty", "needs mode draft-pr"),
     ("issue comment 1 --body hi -R o/drafty", "needs mode comment"),
-    ("issue edit 1 --add-label bug -R o/drafty", "not on the allow list"),
-    ("label create foo -R o/drafty", "not on the allow list"),
-    ("pr merge 1", "merging is never allowed"),
+    ("issue edit 1 --add-label bug -R o/drafty", "needs mode comment"),
+    ("issue close 1 -c x -R o/drafty", "needs mode comment"),
+    ("label create foo -R o/drafty", "needs mode comment"),
+    ("pr merge 1", "merging (including --auto) is never allowed"),
+    ("pr merge 1 --auto --squash", "never allowed"),
     ("pr ready 1", "marking a PR ready"),
     ("auth token", "printing tokens"),
-    ("api -X POST repos/o/drafty/issues", "only GET"),
-    ("api repos/o/drafty/issues -f title=x", "implies POST"),
-    ("api --input body.json repos/o/drafty/issues", "implies POST"),
+    ("api -X POST repos/o/drafty/issues", "not on the allow list for writes"),
+    ("api repos/o/drafty/issues -f title=x", "POST repos/o/drafty/issues is not on"),
+    ("api --input body.json repos/o/drafty/issues", "POST repos/o/drafty/issues is not on"),
+    ("api -X POST repos/o/drafty/issues/1/comments -f body=x", "needs mode comment"),
     ("api graphql -f query=x", "graphql"),
     ("repo delete o/drafty --yes", "never allowed"),
     ("secret set X", "never allowed"),
@@ -171,26 +199,7 @@ def test_triage_git_local_ops_only_in_workspace(tmp_path):
     assert v.allowed
 
 
-# --- comment mode ----------------------------------------------------------------
-
-
-def test_comment_mode():
-    c = ctx(mode="comment")
-    assert check_gh(["issue", "comment", "1", "--body", "hi", "-R", "o/commenty"], c).allowed
-    assert check_gh(["pr", "comment", "1", "--body", "hi", "-R", "o/drafty"], c).allowed
-    v = check_gh(["issue", "comment", "1", "--body", "hi", "-R", "o/unlisted"], c)
-    assert not v.allowed
-    assert "effective mode for o/unlisted is triage" in v.reason
-    v = check_gh(["pr", "create", "--draft", "--title", "x", "--body", "y", "-R", "o/drafty"], c)
-    assert not v.allowed
-    assert "needs mode draft-pr" in v.reason
-
-
-def test_comment_mode_repo_from_origin():
-    c = ctx(mode="comment", runner=FakeRunner(remote="git@github.com:o/commenty.git"))
-    v = check_gh(["issue", "comment", "1", "--body", "hi"], c)
-    assert v.allowed
-    assert v.repo == "o/commenty"
+# --- comment mode: see test_guard_modes.py ------------------------------------
 
 
 # --- draft-pr mode ---------------------------------------------------------------
@@ -249,10 +258,29 @@ def test_draft_pr_edit_own_drafts_only(view, allowed):
     assert v.allowed is allowed
 
 
-def test_draft_pr_never_merge_or_ready():
-    c = ctx(mode="draft-pr")
-    assert not check_gh(["pr", "merge", "1", "-R", "o/drafty"], c).allowed
-    assert not check_gh(["pr", "ready", "1", "-R", "o/drafty"], c).allowed
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pr merge 1 -R o/drafty",
+        "pr merge 1 --auto -R o/drafty",
+        "pr merge --auto --merge",
+        "pr ready 1 -R o/drafty",
+        "pr close 1 -R o/drafty",
+        "repo edit o/drafty --enable-auto-merge",
+        "repo delete o/drafty --yes",
+        "api -X PUT repos/o/drafty/pulls/1/merge",
+        "api -X PUT repos/o/drafty/branches/main/protection --input p.json",
+        "api -X DELETE repos/o/drafty/branches/main/protection",
+        "api -X DELETE repos/o/drafty/git/refs/heads/agent/x",
+        "api -X PATCH repos/o/drafty -F allow_auto_merge=true",
+        "api -X DELETE repos/o/drafty",
+        "api graphql -f query=mutation{enablePullRequestAutoMerge}",
+    ],
+)
+def test_draft_pr_never(cmd):
+    v = check_gh(cmd.split(), ctx(mode="draft-pr"))
+    assert not v.allowed
+    assert "never allowed" in v.reason or "graphql" in v.reason
 
 
 @pytest.mark.parametrize(
@@ -268,6 +296,7 @@ def test_draft_pr_never_merge_or_ready():
         ("push -f origin agent/x", False, "-f"),
         ("push --force-with-lease origin agent/x", False, "--force-with-lease"),
         ("push origin +agent/x", False, "force push"),
+        ("push origin v1:refs/tags/v1", False, "only update branches"),
         ("push origin :agent/x", False, "deleting"),
         ("push --delete origin agent/x", False, "--delete"),
         ("push --tags origin", False, "--tags"),
@@ -350,3 +379,24 @@ def test_redacts_tokens_in_denial(make_config, capsys, events_lines):
 
 def test_evaluate_unknown_tool():
     assert not evaluate("curl", [], ctx()).allowed
+
+
+def test_check_only_prints_verdict(make_config, capsys, events_lines):
+    make_config(autonomy={"mode": "comment"}, repos=[{"name": "o/r", "mode": "comment"}])
+    rc = guard.check_only("gh", ["issue", "comment", "1", "-b", "x", "-R", "o/r"], offline=True)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.startswith("ALLOWED gh issue comment")
+    assert "repo=o/r mode=comment" in out
+    assert "skipped offline: is_issue" in out
+    rc = guard.check_only("gh", ["issue", "comment", "1", "-b", "x", "-R", "o/other"], True)
+    assert rc == guard.DENIED_EXIT
+    assert "not in config" in capsys.readouterr().out
+    assert events_lines() == []
+
+
+def test_cli_guard_check(make_config, run_cli):
+    make_config(repos=[{"name": "o/r"}])
+    rc, out, _ = run_cli("guard", "--check", "--offline", "gh", "pr", "merge", "1", "--auto")
+    assert rc == guard.DENIED_EXIT
+    assert out.startswith("DENIED")
