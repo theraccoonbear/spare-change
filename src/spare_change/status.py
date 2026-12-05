@@ -51,6 +51,7 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
         f"  dry_run: {str(d.dry_run).lower()}\n"
     )
     w(f"schedule: tz={s.timezone} active_hours={s.active_hours or 'any'}")
+    w(f" open_window_hours={s.open_window_hours or 'none'}")
     w(f" pause_until={s.pause_until or 'none'}\n")
     w(
         f"budget: start_after_window_elapsed={b.start_after_window_elapsed:g}"

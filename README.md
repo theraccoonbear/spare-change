@@ -64,7 +64,9 @@ technical stops it). Unknown keys are errors, so typos do not pass silently.
 
 - `[dispatcher]`: `agent_name`, `interval_seconds` between ticks, `dry_run`.
 - `[schedule]`: `timezone`; `active_hours`, a list of `"HH:MM-HH:MM"` ranges
-  that may wrap midnight (empty means any time); `pause_until`, a date
+  that may wrap midnight (empty means any time); `open_window_hours`, ranges
+  in the same form in which the agent may open a new 5-hour window (see
+  "Open window hours"; empty means never); `pause_until`, a date
   (midnight at the start of that day) or datetime in `timezone`. Outside
   active hours or while paused, a running agent is stopped.
 - `[budget]`: the thresholds described in the next section, plus
@@ -192,6 +194,8 @@ Extensions:
 | `run_time_cap` | the current run is longer than `max_run_minutes`: STOP, and no START until that 5-hour window resets |
 | `reset_imminent` | the agent is running and the 5-hour window resets within `interval_seconds` + `reset_margin_seconds`: STOP, so it never runs into (and opens) the next window |
 | `reset_too_close` | the 5-hour window resets in less than `min_run_seconds`: no START |
+| `open_window_hours` | inside `open_window_hours`: START on an unknown window, or the near-reset gate waived (see "Open window hours") |
+| `outside_open_window_hours` | added to `window_unknown` outside `open_window_hours` (when it is set) |
 | `stale_data` | the reading is stale (added to every decision on stale data) |
 | `stale_projected` | START on stale data as a probe (below) |
 | `window_unknown` | stale reading whose 5-hour window has reset: KEEP, no START (below) |
@@ -222,7 +226,8 @@ The rule for a stale reading:
   probe (`stale_projected`). Within a tick or two the running agent refreshes
   the data and the fresh rules (for example `window_used_cap`) apply.
 - If the reading's 5-hour window has already reset, the current window is
-  unknown. A stopped agent is not started (KEEP, `window_unknown`). Starting
+  unknown. A stopped agent is not started (KEEP, `window_unknown`), except
+  inside `open_window_hours` (see "Open window hours"). Starting
   it would open a new 5-hour window at an arbitrary time and shift the
   owner's own window schedule, which defeats the point of only using quota
   that would otherwise expire. The next fresher reading ends this state:
@@ -235,6 +240,42 @@ The rule for a stale reading:
 The cost of a probe is a few minutes of agent work inside a 5-hour window
 that is already open. The code is in `src/spare_change/decide.py` and is
 covered by `tests/test_decide.py` and `tests/test_host_usage.py`.
+
+### Open window hours
+
+`schedule.open_window_hours` (currently `["22:00-07:00"]` in
+`schedule.timezone`) names the hours in which the owner does not use Claude,
+so opening a new 5-hour window then shifts nothing the owner relies on.
+Outside these hours every rule above is unchanged. Inside them:
+
+1. Unknown window. When the newest reading's 5-hour window has reset (stale
+   or fresh, so no reading of the current window exists), the `window_unknown`
+   rule is lifted: a stopped agent may START, and a running one is not stopped
+   by `window_reset` (reason `open_window_hours`). It is not a probe: it runs
+   until mngr reports the new window, within the normal caps
+   (`max_run_minutes`, the weekly ceiling and pace, overage, pause and active
+   hours).
+2. Known window that resets by the end of the current open period. The
+   near-reset gate (`window_not_near_reset`) is waived, so a freshly opened
+   window, whose elapsed percentage is still small, is used: START, or keep
+   running, while 5-hour used is below `start_below_window_used` and weekly
+   is under pace and ceiling; STOP at `stop_at_window_used`. Reason
+   `open_window_hours` is added.
+3. Known window that resets after the open period ends. The normal rules
+   apply, including the near-reset gate, so a run cannot use up the window
+   the owner wakes into except in its last part, as by day.
+4. `reset_imminent` and `reset_too_close` apply as always: each run stops
+   before its window resets, and after the reset rule 1 can start the next.
+
+With `max_run_minutes = 30` a night looks like this: the first tick after
+22:00 finds the window unknown and starts the agent, which opens a window
+(say 22:05 to 03:05) and works in it for 30 minutes (`run_time_cap`, then no
+START until that window resets). After 03:05 the window is unknown again and
+the agent starts and opens a window ending around 08:05; that window reaches
+past 07:00, so rule 3 stops the agent at the next tick, and the normal
+near-reset START uses its last half hour. Outside these hours an unknown
+window is still never opened (`window_unknown`, `outside_open_window_hours`).
+`tests/test_open_window.py` covers the rules and replays such a night.
 
 ### Stopping before a reset
 

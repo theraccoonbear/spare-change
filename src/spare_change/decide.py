@@ -20,6 +20,10 @@ Extensions, each with a reason code:
     weekly_ceiling        weekly used > weekly_ceiling: STOP;
                           weekly used >= weekly_ceiling: no START
     window_used_high      5h used >= start_below_window_used: no START (KEEP)
+    open_window_hours     inside schedule.open_window_hours: START on an unknown
+                          window, or the near-reset gate waived (rules e, f)
+    outside_open_window_hours
+                          window_unknown outside open_window_hours (KEEP)
     weekly_pace_margin    weekly used is not under the margin pace line (KEEP)
     reset_imminent        the agent is running and the 5h window resets within
                           interval_seconds + reset_margin_seconds: STOP, so no
@@ -58,12 +62,38 @@ The rule, for a stale reading:
        stopped by the core window_reset rule.
     d. A probe run that still has no fresh data after probe_minutes is stopped
        (probe_timeout).
+
+Open window hours (schedule.open_window_hours, local times in
+schedule.timezone, for example ["22:00-07:00"]). The owner does not use
+Claude during these hours, so opening a new 5h window then shifts nothing
+the owner relies on. Outside them every rule above is unchanged; the
+window_unknown KEEP also carries outside_open_window_hours when the setting
+is non-empty. Inside them:
+
+    e. Unknown window. When the newest reading's 5h window has reset (stale or
+       fresh; no reading of the current window exists), rule c does not
+       apply: the agent may START, and a running agent is not stopped by
+       window_reset (START or KEEP with reason open_window_hours). It is not a
+       probe: it runs until a reading of the new window arrives, within the
+       normal caps (max_run_minutes, weekly ceiling and pace, overage, pause,
+       active hours). 5h usage rules wait for that reading.
+    f. Known window that resets by the end of the current open period. The
+       "near reset" gate (window_not_near_reset) is waived, so a freshly
+       opened window is used: START, or keep running, while 5h used is below
+       start_below_window_used and weekly is under pace and ceiling; STOP at
+       stop_at_window_used. Reason open_window_hours is added.
+    g. Known window that resets after the open period ends. The normal rules
+       apply (including window_not_near_reset), so the run cannot use up the
+       window the owner wakes into except in its last part, as by day.
+    h. reset_imminent and reset_too_close apply as always: a run stops before
+       each reset, and after the reset rule e can start the next one.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from spare_change.config import Config, parse_range
 from spare_change.usage import Reading
@@ -92,8 +122,12 @@ class Decision:
 def in_active_hours(cfg: Config, now: float) -> bool:
     if not cfg.schedule.active_hours:
         return True
-    local = datetime.fromtimestamp(now, cfg.schedule.tz()).time()
-    for entry in cfg.schedule.active_hours:
+    return _in_ranges(cfg.schedule.active_hours, cfg.schedule.tz(), now)
+
+
+def _in_ranges(ranges: list[str], tz, now: float) -> bool:
+    local = datetime.fromtimestamp(now, tz).time()
+    for entry in ranges:
         start, end = parse_range(entry)
         if start == end:
             return True
@@ -103,6 +137,39 @@ def in_active_hours(cfg: Config, now: float) -> bool:
         elif local >= start or local < end:
             return True
     return False
+
+
+def in_open_window_hours(cfg: Config, now: float) -> bool:
+    """Whether now is inside schedule.open_window_hours (empty: never)."""
+    hours = cfg.schedule.open_window_hours
+    return bool(hours) and _in_ranges(hours, cfg.schedule.tz(), now)
+
+
+def open_window_end(cfg: Config, now: float) -> float | None:
+    """Epoch end of the open_window_hours range that contains now (the latest
+    end if several do; ranges are not chained), math.inf for a whole-day range
+    ("HH:MM-HH:MM" with equal times), None outside open window hours."""
+    tz = cfg.schedule.tz()
+    local = datetime.fromtimestamp(now, tz)
+    t = local.time()
+    best: float | None = None
+    for entry in cfg.schedule.open_window_hours:
+        start, end = parse_range(entry)
+        if start == end:
+            return math.inf
+        if start < end:
+            if not start <= t < end:
+                continue
+            day = local.date()
+        elif t >= start:
+            day = local.date() + timedelta(days=1)
+        elif t < end:
+            day = local.date()
+        else:
+            continue
+        ts = datetime.combine(day, end, tzinfo=tz).timestamp()
+        best = ts if best is None else max(best, ts)
+    return best
 
 
 def is_paused(cfg: Config, now: float) -> bool:
@@ -164,10 +231,24 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
     if run.running and run.started_at is not None and now is not None:
         run_age = now - run.started_at
 
-    # With stale data and a 5h window that has reset since the reading, the
-    # current 5h window is unknown. A stopped agent stays stopped; a running
-    # one is stopped by window_reset below.
-    window_unknown = not fresh and open5 <= 0 and not run.running
+    # Open window hours (schedule.open_window_hours): times the owner has
+    # approved for opening a new 5h window, see the module docstring.
+    open_hours = now is not None and in_open_window_hours(cfg, now)
+    open_end = open_window_end(cfg, now) if open_hours else None
+
+    # Outside open window hours: with stale data and a 5h window that has
+    # reset since the reading, the current 5h window is unknown. A stopped
+    # agent stays stopped; a running one is stopped by window_reset below.
+    # Inside them: the newest reading's 5h window has reset (stale or not), so
+    # nothing is known about the current window and opening one is allowed. A
+    # running agent keeps running until a reading of the new window arrives.
+    window_unknown = open5 <= 0 if open_hours else (not fresh and open5 <= 0 and not run.running)
+    # Inside open window hours the "near reset" gate is waived for a known
+    # window that resets by the end of the current open period: that whole
+    # window is spare. A window reaching past it keeps the normal gate, so a
+    # run does not use up the window the owner wakes into.
+    waive_gate = open_hours and open5 > 0 and open_end is not None and now + open5 <= open_end
+    open_tag = ["open_window_hours"] if (open_hours and window_unknown) or waive_gate else []
 
     stops: list[str] = []
     if reading.overage:
@@ -183,7 +264,7 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
     if not window_unknown:
         if open5 <= 0:
             stops.append("window_reset")
-        elif el5 <= b.start_after_window_elapsed:
+        elif el5 <= b.start_after_window_elapsed and not waive_gate:
             stops.append("window_not_near_reset")
         if open5 > 0 and u5 >= b.stop_at_window_used:
             stops.append("window_used_cap")
@@ -199,8 +280,10 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
         return Decision(STOP, stops + reasons, metrics)
 
     blocks: list[str] = []
-    if window_unknown:
+    if window_unknown and not open_hours:
         blocks.append("window_unknown")
+        if cfg.schedule.open_window_hours:
+            blocks.append("outside_open_window_hours")
     if not window_unknown and u5 >= b.start_below_window_used:
         blocks.append("window_used_high")
     if not window_unknown and 0 < open5 < b.min_run_seconds:
@@ -212,11 +295,16 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
     if run.cap_until is not None and now is not None and now < run.cap_until:
         blocks.append("run_time_cap")
     if blocks:
-        return Decision(KEEP, blocks + reasons, metrics)
+        return Decision(KEEP, blocks + open_tag + reasons, metrics)
 
+    if window_unknown:
+        # Inside open window hours only: start (or keep running) without
+        # knowing the current window. Not a probe: the run lasts until a
+        # reading of the new window arrives, within max_run_minutes.
+        return Decision(START, [*open_tag, *reasons], metrics)
     if fresh:
-        return Decision(START, ["start_ok"], metrics)
+        return Decision(START, ["start_ok", *open_tag], metrics)
     if run.running and run.probe:
         # A probe is already running and has not timed out: let it refresh.
-        return Decision(KEEP, ["probe_running", *reasons], metrics, probe=True)
-    return Decision(START, ["stale_projected", *reasons], metrics, probe=True)
+        return Decision(KEEP, ["probe_running", *open_tag, *reasons], metrics, probe=True)
+    return Decision(START, ["stale_projected", *open_tag, *reasons], metrics, probe=True)

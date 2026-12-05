@@ -20,12 +20,24 @@ interval_seconds = 300
 dry_run = true
 
 [schedule]
-# Time zone for active_hours and pause_until. [dispatcher]
+# Time zone for active_hours, open_window_hours and pause_until. [dispatcher]
 timezone = "America/Chicago"
 # Local times the agent may run, as "HH:MM-HH:MM" (24-hour). A range may wrap
 # midnight ("22:00-06:00"). Empty means any time. Outside these hours a running
 # agent is stopped. [dispatcher]
 active_hours = []
+# Local times in which the agent may open a new 5-hour window, as
+# "HH:MM-HH:MM" ranges like active_hours (empty: never). Inside them:
+#  - when the newest reading's 5-hour window has reset (no reading of the
+#    current window exists), the agent may start without knowing the window
+#    and runs until a reading of the new window arrives, within
+#    max_run_minutes, the weekly ceiling and pace, and overage;
+#  - a known window that resets by the end of the open period is used from
+#    its start: start_after_window_elapsed is waived, while 5-hour used stays
+#    below start_below_window_used (stop at stop_at_window_used);
+#  - a window that resets after the open period ends keeps the normal rules.
+# Outside them nothing changes. See "Open window hours" in README. [dispatcher]
+open_window_hours = ["22:00-07:00"]
 # Pause until this date ("2026-12-24", midnight at the start of that day) or
 # datetime ("2026-12-24T08:00"), in timezone. Empty means not paused. A running
 # agent is stopped while paused. [dispatcher]
