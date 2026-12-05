@@ -555,3 +555,71 @@ def test_task_post_refused_outside_broker(run_cli, make_config, monkeypatch):
     monkeypatch.delenv("SPARE_CHANGE_ROLE")
     rc, _, err = run_cli("task", "post", "--repo", "o/c", "--issue", "2")
     assert rc == 2 and "broker container" in err
+
+
+# --- method and write in broker events ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv,kind",
+    [
+        (["api", "repos/o/c/issues/1", "--jq", ".body"], {"method": "GET", "write": False}),
+        (
+            ["api", "-X", "GET", "repos/o/c/issues", "-f", "state=open"],
+            {"method": "GET", "write": False},
+        ),
+        (["api", "repos/o/c/issues/1/comments", "-f", "body=x"], {"method": "POST", "write": True}),
+        (
+            ["api", "repos/o/c/issues/1/comments", "--input", "f.json"],
+            {"method": "POST", "write": True},
+        ),
+        (
+            ["api", "--method=patch", "repos/o/c/issues/comments/9"],
+            {"method": "PATCH", "write": True},
+        ),
+        (["api", "-XDELETE", "repos/o/c/labels/x"], {"method": "DELETE", "write": True}),
+        (["api", "-X", "GET", "-X", "POST", "repos/o/c"], {"method": "POST", "write": True}),
+        (["api", "repos/o/c", "-X"], {"method": "unknown", "write": True}),
+        (["issue", "view", "2"], {"write": False}),
+        (["issue", "comment", "2", "-b", "x"], {"write": True}),
+        (["auth", "status"], {"write": False}),
+        ([], {"write": False}),
+    ],
+)
+def test_gh_call_kind(argv, kind):
+    assert guard.gh_call_kind(argv) == kind
+
+
+def test_allowed_api_event_has_method(events_lines):
+    reg = broker.Registry()
+    cap = reg.register("sc-held", hold=True)
+    resp = handle(req(cap, ["api", "repos/o/c/issues/1", "--jq", ".body"]), reg, FakeGh())
+    assert resp["ok"], resp
+    ev = events_lines()[-1]
+    assert ev["type"] == "broker.allowed"
+    assert ev["data"]["method"] == "GET" and ev["data"]["write"] is False
+
+
+def test_denied_api_event_has_method(events_lines):
+    reg = broker.Registry()
+    cap = reg.register("sc-held", hold=True)
+    gh = FakeGh()
+    argv = ["api", "-X", "PATCH", "repos/o/c/issues/comments/9", "-f", "body=secret text"]
+    resp = handle(req(cap, argv), reg, gh)
+    assert not resp["ok"] and gh.calls == []
+    ev = events_lines()[-1]
+    assert ev["type"] == "broker.denied"
+    assert ev["data"]["method"] == "PATCH" and ev["data"]["write"] is True
+    assert "secret text" not in json.dumps(ev)
+
+
+def test_non_api_events_have_write_only(events_lines):
+    reg = broker.Registry()
+    cap = reg.register("sc-held", hold=True)
+    handle(req(cap, ["issue", "view", "2", "-R", "o/c"]), reg, FakeGh())
+    ev = events_lines()[-1]
+    assert ev["data"]["write"] is False and "method" not in ev["data"]
+    handle(req(cap, ["issue", "comment", "2", "-R", "o/c", "-b", "x"]), reg, FakeGh())
+    ev = events_lines()[-1]
+    assert ev["type"] == "broker.denied"
+    assert ev["data"]["write"] is True and "method" not in ev["data"]

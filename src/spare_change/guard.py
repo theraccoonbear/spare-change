@@ -739,6 +739,30 @@ def _api_path(raw: str) -> str | None:
     return path.split("?", 1)[0].split("#", 1)[0].strip("/")
 
 
+def _api_method(flags: dict[str, list[str]]) -> str:
+    """The HTTP method gh uses: the last -X/--method, else POST when fields or
+    --input are given, else GET."""
+    body = any(flags.get(f) for f in ("raw-field", "field", "input"))
+    return (_last(flags, "method") or ("POST" if body else "GET")).upper()
+
+
+def gh_call_kind(args: list[str]) -> dict:
+    """For logging: {"write": bool}, plus "method" for `gh api`.
+
+    `gh api` gets the effective HTTP method exactly as _check_api parses it
+    ("unknown" if the flags do not parse) and write = method is not GET.
+    Other commands are writes when they are on the GH_WRITES list.
+    """
+    if not args:
+        return {"write": False}
+    if args[0] == "api":
+        flags, _pos, err = _parse_flags(args[1:], _API_FLAGS, strict=False)
+        method = "unknown" if err else _api_method(flags)
+        return {"method": method, "write": method != "GET"}
+    sub = args[1] if len(args) > 1 and not args[1].startswith("-") else ""
+    return {"write": (args[0], sub) in GH_WRITES}
+
+
 def _check_api(args: list[str], ctx: Context) -> Verdict:
     flags, pos, err = _parse_flags(args[1:], _API_FLAGS, strict=False)
     if err:
@@ -752,8 +776,7 @@ def _check_api(args: list[str], ctx: Context) -> Verdict:
         )
     if any("method-override" in h.lower() for h in flags.get("header", [])):
         return Verdict(False, "gh api with a method override header is not allowed")
-    body = any(flags.get(f) for f in ("raw-field", "field", "input"))
-    method = (_last(flags, "method") or ("POST" if body else "GET")).upper()
+    method = _api_method(flags)
     host = _last(flags, "hostname")
     if path is None or (host and host.lower() != "github.com"):
         return Verdict(False, f"gh api {method}: only api.github.com is allowed")

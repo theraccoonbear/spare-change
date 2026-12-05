@@ -560,7 +560,11 @@ and agents) has no GitHub token.
   fields are rejected. See `src/spare_change/protocol.py`.
 - Logging: every decision is an event, `broker.allowed` or `broker.denied`,
   with the agent name, the command (for example `gh issue view`), the repo
-  and the reason, plus one line in the broker's container log. Bodies,
+  and the reason, plus one line in the broker's container log. Each event
+  also carries a boolean `write` (for `gh api`, the method is not GET;
+  otherwise the command is on the write list) and, for `gh api`, `method`:
+  the effective HTTP method as the guard parsed it (`-X`/`--method`, else
+  POST with `-f`, `-F` or `--input`, else GET). Bodies,
   argument values and tokens are never logged; output is redacted for
   token shapes and the token's value.
 - git: the agent has no Git credentials. Clones and fetches of the public
