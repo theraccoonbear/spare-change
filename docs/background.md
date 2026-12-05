@@ -1,7 +1,9 @@
-# Spare Change: handoff brief
+# Background
+
+This was the original planning brief, kept for context.
 
 ## Idea
-Use spare Claude Max capacity (quota that would otherwise go unused before the 5-hour window or the weekly limit resets) for background agent work: grooming and fixing issues in my own repos first, and opt-in open source projects later.
+Use spare Claude Max capacity (quota that would otherwise go unused before the 5-hour window or the weekly limit resets) for background agent work: grooming and fixing issues in the owner's repos first, and opt-in open source projects later.
 
 ## What we found
 - Max limits: rolling 5-hour window plus weekly limits. "Spare" means headroom close to a reset.
@@ -21,7 +23,7 @@ Run every 5 minutes. START when more than 90% of the 5-hour window has elapsed, 
 #!/usr/bin/env bash
 set -euo pipefail
 
-AGENT="my-agent"
+AGENT="spare-agent"
 
 snapshot="$(mngr usage --format json)"
 
@@ -58,13 +60,5 @@ case "$state" in
 esac
 ```
 
-## Next steps for this session
-1. Install mngr and the usage plugin (check the README for the plugin install step), then confirm `mngr usage --format json` works.
-2. Write a skill: "groom and work issues labeled `agent-ok` in my repos; open draft PRs only."
-3. Create the agent with `mngr create`, then wire up the dispatcher on a schedule.
-4. Later: package this as a proper daemon with a config file, review inbox and opt-in work queue.
-
-## Code style preferences
-- K&R braces (opening brace on the same line).
-- Always deliver complete updated files, never one-line swap instructions.
-- No em dashes or smart quotes in writing.
+## Next steps
+See docs/ROADMAP.md.

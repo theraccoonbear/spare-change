@@ -513,3 +513,4 @@ For readers who know pip but not uv:
 - `skills/spare-change-triage/SKILL.md`: the agent's instructions.
 - `config.toml`, `.env.example`, `Containerfile`, `compose.yaml`, `Makefile`.
 - `docs/ROADMAP.md`: notes on what comes next.
+- `docs/background.md`: the original planning brief, kept for context.
