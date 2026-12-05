@@ -300,7 +300,8 @@ replays the first live run's timeline.
 
 ### From decision to action
 
-A STOPPED agent on START runs `mngr start NAME --resume-message ...`; a
+A STOPPED agent on START runs `mngr start NAME --resume-message ...` (text in
+`templates/resume-message.md`); a
 RUNNING, WAITING or RUNNING_BACKGROUND agent on STOP runs `mngr stop NAME`.
 Other states (MISSING, DONE, REPLACED, UNKNOWN and so on) are left alone. The
 current run's start time and probe state are kept in
@@ -390,8 +391,9 @@ Selection is deterministic Python; the agent only executes:
   since, keeps returning the current issue until it is done (so a restarted
   agent resumes), and prints nothing when all are done. It uses read-only
   `gh issue list` calls.
-- `spare-change task template` prints the report template;
-  `spare-change task comment-template` prints the GitHub comment template.
+- `spare-change task template` prints the report template
+  (`templates/triage-report.md`); `spare-change task comment-template` prints
+  the GitHub comment template (`templates/triage-comment.md`).
 - `spare-change task done --repo X --issue N --report PATH` records
   completion; it rejects reports with missing sections. In comment mode the
   agent adds `--comment-url URL` (and `--comment-action updated` when it
@@ -726,6 +728,10 @@ For readers who know pip but not uv:
   expiry), `client.py` (agent-side gh client), `protocol.py`, `ghexec.py`
   (where gh runs), `tokens.py` (secret files), `tasks.py`, `post.py`,
   `status.py`, `agent.py`, `paths.py`.
+- `templates/`: the report, comment and agent prompt templates as plain
+  Markdown with `{placeholder}` slots, loaded by `templates.py` (a missing
+  file or an unknown placeholder is an error). The image keeps them in
+  `/opt/spare-change/templates`.
 - `tests/`: pytest suite and JSON fixtures.
 - `guard/`: the gh (broker client) and git (local guard) wrapper scripts and
   the PATH snippet for shells.

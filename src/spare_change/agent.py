@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from spare_change import client, events, paths, protocol, tasks, tokens
+from spare_change import client, events, paths, protocol, tasks, templates, tokens
 from spare_change.config import Config, config_path
 from spare_change.guard import HOLD_ENV, REAL
 from spare_change.mngr import Mngr
@@ -27,39 +27,13 @@ SEED_MESSAGE = "Reply with the single word ok. Do not use any tools."
 
 
 def initial_message(cfg: Config) -> str:
-    return (
-        "Follow the spare-change-triage skill. Run `spare-change task next`, triage that"
-        " issue, write the report, run `spare-change task done`, and repeat until"
-        " `spare-change task next` prints nothing. Write to GitHub only what the skill"
-        " allows for the task's effective `mode`; in triage mode, nothing."
-        f" The global ceiling is {cfg.autonomy.mode}."
-    )
+    return templates.message("initial-message.md", mode=cfg.autonomy.mode)
 
 
 def one_issue_message(cfg: Config, ref: str, hold: bool) -> str:
-    text = (
-        f"Follow the spare-change-triage skill for exactly one issue: {ref}."
-        " Run `spare-change task next`; it returns only that issue. Triage it, write the"
-        " report, and run `spare-change task done`."
-    )
     if hold:
-        text += (
-            " GitHub writes are held for the owner's review: write the comment draft to"
-            " `comment_path` (the task JSON has draft_comment=true), but do not post it, add"
-            " labels, close or edit anything on GitHub. Record the suggested labels with"
-            " `task done --suggested-labels a,b`. Never run `spare-change task post`; that is"
-            " the owner's step."
-        )
-    else:
-        text += (
-            " Write to GitHub only what the skill allows for the task's effective `mode`."
-            f" The global ceiling is {cfg.autonomy.mode}."
-        )
-    text += (
-        " After `task done` succeeds, stop working: reply that you are finished and wait."
-        " Do not pick other issues or start other work."
-    )
-    return text
+        return templates.message("one-issue-held-message.md", ref=ref)
+    return templates.message("one-issue-message.md", ref=ref, mode=cfg.autonomy.mode)
 
 
 def ensure_workspace() -> str:

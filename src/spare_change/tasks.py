@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import events, ghexec, paths
+from spare_change import events, ghexec, paths, templates
 from spare_change.config import Config, RepoConfig, mode_at_least
 from spare_change.guard import REAL, TRIAGE_MARKER, hold_writes
 
@@ -58,76 +58,6 @@ REPORT_SECTIONS = (
     "Open questions for the owner",
     "Suggested next step",
 )
-
-REPORT_TEMPLATE = """\
-# {repo}#{number}: {title}
-
-- URL: {url}
-- Triaged: {date}
-- Issue updatedAt: {updated_at}
-
-## Summary
-
-One or two paragraphs: what the issue asks for, in your own words.
-
-## Type
-
-One of: bug, feature, chore, question.
-
-## Affected area
-
-Files, modules or features involved, with paths.
-
-## Reproducibility
-
-Reproducible, not reproducible, or not applicable, and why. Exact steps (or the
-command and expected versus actual output) to reproduce.
-
-## Suggested labels
-
-Labels from the repo's existing label scheme (see `gh label list`). Do not
-invent labels when the repo has a scheme; say so if a new one seems needed.
-
-## Size
-
-S, M or L, with one line of justification.
-
-## Risk
-
-Low, medium or high: what could break, and who would notice.
-
-## agent-ok candidate
-
-Yes or no, and why. A good candidate is well specified, testable, small to
-medium, and low risk.
-
-## Open questions for the owner
-
-Numbered questions, or "None".
-
-## Suggested next step
-
-One concrete next action.
-"""
-
-
-COMMENT_TEMPLATE = """\
-{marker}
-**Automated triage** by the repo owner's Spare Change agent. The owner reviews
-it; it may be wrong.
-
-- **Type:** bug, feature, chore or question
-- **Area:** files or features involved
-- **Reproducibility:** one line
-- **Size / risk:** S, M or L / low, medium or high
-- **Suggested labels:** labels from this repo's scheme
-
-**Summary:** one or two sentences in your own words.
-
-**Questions:** numbered, only if something is unclear. Omit this line otherwise.
-
-<sub>Triaged {date}. Re-triage updates this comment.</sub>
-"""
 
 CLOSED_AS = ("not-planned", "duplicate")
 COMMENT_ACTIONS = ("created", "updated")
@@ -566,7 +496,8 @@ def list_reports() -> list[Path]:
 
 
 def render_template(task: dict) -> str:
-    return REPORT_TEMPLATE.format(
+    return templates.render(
+        "triage-report.md",
         repo=task.get("repo", "OWNER/REPO"),
         number=task.get("number", "N"),
         title=task.get("title", "TITLE"),
@@ -577,6 +508,6 @@ def render_template(task: dict) -> str:
 
 
 def render_comment_template() -> str:
-    return COMMENT_TEMPLATE.format(
-        marker=TRIAGE_MARKER, date=datetime.now(UTC).strftime("%Y-%m-%d")
+    return templates.render(
+        "triage-comment.md", marker=TRIAGE_MARKER, date=datetime.now(UTC).strftime("%Y-%m-%d")
     )

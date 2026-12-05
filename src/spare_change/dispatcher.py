@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-from spare_change import events, paths, tokens
+from spare_change import events, paths, templates, tokens
 from spare_change.config import Config, ConfigError, load_config
 from spare_change.decide import START, STOP, Decision, RunInfo, decide
 from spare_change.mngr import Mngr, MngrError
@@ -24,10 +24,7 @@ from spare_change.usage import Reading, UsageError, merge, parse_usage, read_hos
 
 RUNNING_STATES = ("RUNNING", "WAITING", "RUNNING_BACKGROUND")
 HEARTBEAT_SECONDS = 3600
-RESUME_MESSAGE = (
-    "Continue where you left off. Follow the spare-change-triage skill: run"
-    " `spare-change task next` first."
-)
+RESUME_MESSAGE = templates.message("resume-message.md")
 
 
 def plan_action(decision: str, state: str) -> str:
@@ -321,7 +318,10 @@ def startup_summary(cfg: Config) -> None:
         if os.environ.get(var):
             log("WARN", f"{var} is set in this container; the GitHub token belongs in the broker")
     if os.environ.get("ANTHROPIC_API_KEY"):
-        log("WARN", "ANTHROPIC_API_KEY is set; use the Max login token instead of an API key")
+        log(
+            "WARN",
+            "ANTHROPIC_API_KEY is set; use the Max login token instead of an API key",
+        )
     if d.dry_run:
         log(
             "INFO",
