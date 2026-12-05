@@ -46,7 +46,7 @@ weekly_pace_margin = 0.30
 weekly_ceiling = 70
 # Stop a run that has lasted longer than this; no new start until that 5-hour
 # window resets. [dispatcher]
-max_run_minutes = 120
+max_run_minutes = 30
 # Usage data older than this (or flagged stale by mngr) is stale; see the
 # stale-data rule in README. Applies to both usage sources. [dispatcher]
 max_data_age_minutes = 30
