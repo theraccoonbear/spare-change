@@ -51,6 +51,7 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
         f"  dry_run: {str(d.dry_run).lower()}\n"
     )
     w(f"schedule: tz={s.timezone} active_hours={s.active_hours or 'any'}")
+    w(f" open_window_hours={s.open_window_hours or 'none'}")
     w(f" pause_until={s.pause_until or 'none'}\n")
     w(
         f"budget: start_after_window_elapsed={b.start_after_window_elapsed:g}"
@@ -58,7 +59,8 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
         f" stop_at_window_used={b.stop_at_window_used:g}"
         f" weekly_pace_margin={b.weekly_pace_margin:g}"
         f" weekly_ceiling={b.weekly_ceiling:g} max_run_minutes={b.max_run_minutes}"
-        f" max_data_age_minutes={b.max_data_age_minutes} probe_minutes={b.probe_minutes}\n"
+        f" max_data_age_minutes={b.max_data_age_minutes} probe_minutes={b.probe_minutes}"
+        f" reset_margin_seconds={b.reset_margin_seconds} min_run_seconds={b.min_run_seconds}\n"
     )
     w(f"autonomy: mode={a.mode} max_open_draft_prs={a.max_open_draft_prs}")
     w(f" max_new_prs_per_day={a.max_new_prs_per_day}\n")

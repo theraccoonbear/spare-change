@@ -12,19 +12,32 @@
 [dispatcher]
 # Agent that mngr manages and the dispatcher starts and stops. [dispatcher]
 agent_name = "spare-change"
-# Seconds between dispatcher ticks. [dispatcher]
+# Seconds between dispatcher ticks; the tick before a 5-hour reset comes
+# sooner, see reset_margin_seconds. [dispatcher]
 interval_seconds = 300
 # true: log the decision and never start or stop the agent. Env DRY_RUN
 # (true/false) overrides this. [dispatcher]
 dry_run = true
 
 [schedule]
-# Time zone for active_hours and pause_until. [dispatcher]
+# Time zone for active_hours, open_window_hours and pause_until. [dispatcher]
 timezone = "America/Chicago"
 # Local times the agent may run, as "HH:MM-HH:MM" (24-hour). A range may wrap
 # midnight ("22:00-06:00"). Empty means any time. Outside these hours a running
 # agent is stopped. [dispatcher]
 active_hours = []
+# Local times in which the agent may open a new 5-hour window, as
+# "HH:MM-HH:MM" ranges like active_hours (empty: never). Inside them:
+#  - when the newest reading's 5-hour window has reset (no reading of the
+#    current window exists), the agent may start without knowing the window
+#    and runs until a reading of the new window arrives, within
+#    max_run_minutes, the weekly ceiling and pace, and overage;
+#  - a known window that resets by the end of the open period is used from
+#    its start: start_after_window_elapsed is waived, while 5-hour used stays
+#    below start_below_window_used (stop at stop_at_window_used);
+#  - a window that resets after the open period ends keeps the normal rules.
+# Outside them nothing changes. See "Open window hours" in README. [dispatcher]
+open_window_hours = ["22:00-07:00"]
 # Pause until this date ("2026-12-24", midnight at the start of that day) or
 # datetime ("2026-12-24T08:00"), in timezone. Empty means not paused. A running
 # agent is stopped while paused. [dispatcher]
@@ -46,7 +59,7 @@ weekly_pace_margin = 0.30
 weekly_ceiling = 70
 # Stop a run that has lasted longer than this; no new start until that 5-hour
 # window resets. [dispatcher]
-max_run_minutes = 120
+max_run_minutes = 30
 # Usage data older than this (or flagged stale by mngr) is stale; see the
 # stale-data rule in README. Applies to both usage sources. [dispatcher]
 max_data_age_minutes = 30
@@ -55,6 +68,14 @@ max_data_age_minutes = 30
 # A stale reading whose 5-hour window has already reset never starts the agent.
 # [dispatcher]
 probe_minutes = 10
+# A running agent is stopped once the 5-hour window resets within
+# interval_seconds plus this many seconds, and the dispatcher's next tick is
+# pulled in to land this many seconds before each reset, so no run continues
+# into (and opens) the next window. [dispatcher]
+reset_margin_seconds = 60
+# Never start when the 5-hour window resets in less than this many seconds.
+# [dispatcher]
+min_run_seconds = 300
 
 [usage]
 # Quota recorded by the host Claude Code status line
@@ -140,3 +161,16 @@ notes = """\
 Large backlog. Written in BASIC. Needs close owner involvement before any work \
 beyond triage. Has its own label scheme (tier:*, hygiene, someday); triage must \
 suggest labels from that scheme."""
+
+[[repos]]
+name = "theraccoonbear/spare-change"
+label = "agent-ok"
+mode = "comment"
+max_mode = "comment"
+priority = 2
+notes = """\
+This is the tool's own repository. Triage and comment only. For issues that \
+touch the guard, broker, skills, templates, config or secrets handling, flag \
+the risk in the comment and leave implementation to the owner. Labels in use: \
+bug, enhancement, documentation, question, duplicate, invalid, wontfix, \
+good first issue, help wanted, accessibility (GitHub defaults)."""

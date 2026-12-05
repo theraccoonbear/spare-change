@@ -23,7 +23,9 @@ Owner actions (`spare-change task post`) run inside the broker container
 and call gh directly; they never go through the socket.
 
 Every gh decision is logged as broker.allowed or broker.denied with the
-agent name, the command and the repo; never bodies or tokens.
+agent name, the command and the repo; never bodies or tokens. Each event
+also has a boolean `write` and, for `gh api`, `method`: the effective HTTP
+method as the guard parsed it (see guard.gh_call_kind).
 """
 
 from __future__ import annotations
@@ -312,7 +314,13 @@ def _denied(ident_name: str, argv: list[str], reason: str, mode: str, repo=None)
     reason = _redact(reason)[:300]
     _log(
         "denied",
-        {"agent": ident_name, "command": command_label(argv), "repo": repo, "reason": reason},
+        {
+            "agent": ident_name,
+            "command": command_label(argv),
+            **guard.gh_call_kind(argv),
+            "repo": repo,
+            "reason": reason,
+        },
     )
     v = guard.Verdict(False, reason, mode, repo)
     return protocol.response(
@@ -373,6 +381,7 @@ def handle_gh(req: dict, ident: Identity, cfg: Config, gh_run: GhRun) -> dict:
             {
                 "agent": ident.name,
                 "command": command_label(argv),
+                **guard.gh_call_kind(argv2),
                 "repo": verdict.repo or default_repo,
                 "mode": verdict.mode if verdict.repo else None,
                 "exit": proc.returncode,

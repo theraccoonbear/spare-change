@@ -50,7 +50,7 @@ def parse_hhmm(text: str) -> time:
 def parse_range(text: str) -> tuple[time, time]:
     parts = text.split("-")
     if len(parts) != 2:
-        raise ValueError(f"active_hours entry '{text}' must look like HH:MM-HH:MM")
+        raise ValueError(f"hours entry '{text}' must look like HH:MM-HH:MM")
     return parse_hhmm(parts[0].strip()), parse_hhmm(parts[1].strip())
 
 
@@ -74,6 +74,8 @@ class DispatcherConfig(_Strict):
 class ScheduleConfig(_Strict):
     timezone: str = "America/Chicago"
     active_hours: list[str] = Field(default_factory=list)
+    # Local times in which the agent may open a new 5h window (see decide.py).
+    open_window_hours: list[str] = Field(default_factory=list)
     pause_until: str = ""
 
     @field_validator("timezone")
@@ -85,7 +87,7 @@ class ScheduleConfig(_Strict):
             raise ValueError(f"unknown timezone '{v}'") from exc
         return v
 
-    @field_validator("active_hours")
+    @field_validator("active_hours", "open_window_hours")
     @classmethod
     def _hours(cls, v: list[str]) -> list[str]:
         for entry in v:
@@ -133,6 +135,11 @@ class BudgetConfig(_Strict):
     max_run_minutes: int = Field(120, ge=1)
     max_data_age_minutes: int = Field(30, ge=1)
     probe_minutes: int = Field(10, ge=1)
+    # A running agent is stopped once the 5h reset is within interval_seconds
+    # plus this margin, so no tick can land after the reset with it running.
+    reset_margin_seconds: int = Field(60, ge=0)
+    # No START when the 5h window resets in less than this many seconds.
+    min_run_seconds: int = Field(300, ge=0)
 
     @model_validator(mode="after")
     def _order(self) -> BudgetConfig:

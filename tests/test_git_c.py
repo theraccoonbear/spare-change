@@ -277,6 +277,11 @@ CONFIG_KEY_ALLOWED = [
     ["config", "list"],
     ["config", "get", "--all", "user.name"],
     ["config", "--get-urlmatch", "http", "https://x.example"],
+    ["config", "--local", "--includes", "-z", "--list"],
+    ["config", "--worktree", "--includes", "-z", "--list"],
+    ["config", "--no-includes", "--null", "--list"],
+    ["config", "--includes", "--get-regexp", r"^remote\."],
+    ["config", "--includes", "user.name"],
 ]
 CONFIG_KEY_DENIED = [
     ["config", "--show-origin", "a.b", "value"],
@@ -297,6 +302,12 @@ CONFIG_KEY_DENIED = [
     ["config", "edit"],
     ["config", "--global", "user.name", "Bob"],
     ["config", "--blob", "x", "user.name"],
+    ["config", "--includes", "a.b", "value"],
+    ["config", "--local", "--includes", "-z"],
+    ["config", "--includes", "--unset", "a.b"],
+    ["config", "--includes", "--add", "a.b", "c"],
+    ["config", "--includes", "--replace-all", "a.b", "c"],
+    ["config", "--includes", "--list", "a.b"],
 ]
 
 
@@ -312,3 +323,67 @@ def test_config_single_key_read_allowed(tmp_path, sub, pairs):
 def test_config_single_key_write_denied(tmp_path, sub, pairs):
     v = check_git([*pairs, *sub], c(tmp_path))
     assert not v.allowed
+
+
+# The exact argv Claude Code sent in the first live run (2026-12-05 17:03:40Z
+# and 17:28:05-17:28:11Z), denied then as "git -c core.askPass is not allowed
+# with git config (read-only subcommands only)".
+LIVE_RUN_C_PAIRS = [
+    "core.askPass=",
+    "protocol.ext.allow=never",
+    ALT,
+    "submodule.recurse=false",
+    "log.showSignature=false",
+    "format.pretty=medium",
+    "log.mailmap=false",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "diff.autoRefreshIndex=false",
+    *(
+        f"hook.{h}.enabled=false"
+        for h in (
+            "applypatch-msg",
+            "pre-applypatch",
+            "post-applypatch",
+            "pre-commit",
+            "pre-merge-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "pre-rebase",
+            "post-checkout",
+            "post-merge",
+            "pre-push",
+            "pre-receive",
+            "update",
+            "proc-receive",
+            "post-receive",
+            "post-update",
+            "reference-transaction",
+            "push-to-checkout",
+            "pre-auto-gc",
+            "post-rewrite",
+            "sendemail-validate",
+            "fsmonitor-watchman",
+            "p4-changelist",
+            "p4-prepare-changelist",
+            "p4-post-changelist",
+            "p4-pre-submit",
+            "post-index-change",
+        )
+    ),
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=",
+    "safe.bareRepository=explicit",
+    "protocol.file.allow=never",
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=",
+]
+
+
+@pytest.mark.parametrize("scope", ["--local", "--worktree"])
+def test_live_run_config_list_allowed(tmp_path, scope):
+    args = [x for pair in LIVE_RUN_C_PAIRS for x in ("-c", pair)]
+    args += ["config", scope, "--includes", "-z", "--list"]
+    v = check_git(args, c(tmp_path))
+    assert v.allowed, v.reason
