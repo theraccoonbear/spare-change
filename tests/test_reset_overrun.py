@@ -243,3 +243,67 @@ def test_slow_tick_still_lands_before_reset():
     t += dispatcher.next_sleep(cfg, RESET - t) + 20
     assert t < RESET
     assert RESET - t <= 360
+
+
+# --- the evening after the first live run, with the repo's config.toml -----------------
+
+
+def test_evening_timeline_with_repo_config(capsys):
+    """Dry evaluation of 2026-12-05 21:40-22:45Z: the 5h window resets at
+    22:30:00Z (host reading of 17:46:51Z: 2% used; weekly 14%, resets
+    2026-12-09T09:00Z). Ticks keep the phase of the 17:40:13Z tick. The agent
+    reports fresh usage while it runs. 22:00Z is 16:00 in America/Chicago, so
+    open_window_hours does not apply."""
+    from spare_change.config import load_config
+    from test_config import ROOT
+
+    cfg = load_config(ROOT / "config.toml", env={"DRY_RUN": "false"})
+    assert cfg.budget.max_run_minutes == 30
+    reset = ts(22, 30)
+    host = (datetime(2026, 12, 5, 17, 46, 51, tzinfo=UTC).timestamp(), 2.0)
+    agent = FakeAgent()
+    last = host
+    t = ts(21, 40, 13)
+    log = []
+    while t < ts(22, 45):
+        if agent.state == "RUNNING":
+            last = (t, last[1] + 1.0)
+        updated, u5 = last
+        win_reset = reset if t < reset or updated < reset else reset + 18000
+        text = json.dumps(
+            {
+                "now": t,
+                "sources": [
+                    {
+                        "source": "claude",
+                        "updated_at": updated,
+                        "is_stale": False,
+                        "five_hour": {
+                            "used_percentage": u5,
+                            "resets_at": win_reset,
+                            "window_seconds": 18000,
+                        },
+                        "seven_day": {
+                            "used_percentage": 14.0,
+                            "resets_at": datetime(2026, 12, 9, 9, tzinfo=UTC).timestamp(),
+                            "window_seconds": WEEK,
+                        },
+                    }
+                ],
+            }
+        )
+        agent.clock = t
+        res = dispatcher.tick(
+            cfg, agent, usage_text=text, agent_state=agent.state, now=t, out=io.StringIO()
+        )
+        assert res.ok
+        stamp = datetime.fromtimestamp(t, UTC).strftime("%H:%M:%S")
+        log.append(f"{stamp}Z {res.line.split(' ', 1)[1]}")
+        t += dispatcher.next_sleep(cfg, res.open5)
+    with capsys.disabled():
+        print("\n" + "\n".join(log))
+    starts = [c[1] for c in agent.calls if c[0] == "start"]
+    stops = [c[1] for c in agent.calls if c[0] == "stop"]
+    assert starts == [ts(22, 0, 13)]
+    assert stops == [ts(22, 25, 13)]
+    assert stops[0] < reset
