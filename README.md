@@ -68,7 +68,8 @@ technical stops it). Unknown keys are errors, so typos do not pass silently.
   (midnight at the start of that day) or datetime in `timezone`. Outside
   active hours or while paused, a running agent is stopped.
 - `[budget]`: the thresholds described in the next section, plus
-  `max_data_age_minutes` and `probe_minutes` for stale data.
+  `max_data_age_minutes` and `probe_minutes` for stale data, and
+  `reset_margin_seconds` and `min_run_seconds` for stopping before a reset.
 - `[usage]`: `host_usage_file`, the host recorder's file inside the container
   (default `/var/lib/spare-change/host-usage/latest.json`); `""` disables it.
 - `[autonomy]`: `mode` is the global ceiling, `triage` < `comment` <
@@ -189,6 +190,8 @@ Extensions:
 | `window_used_cap` | u5 >= `stop_at_window_used`: STOP, even mid-window |
 | `weekly_ceiling` | uw > `weekly_ceiling`: STOP; uw >= it: no START |
 | `run_time_cap` | the current run is longer than `max_run_minutes`: STOP, and no START until that 5-hour window resets |
+| `reset_imminent` | the agent is running and the 5-hour window resets within `interval_seconds` + `reset_margin_seconds`: STOP, so it never runs into (and opens) the next window |
+| `reset_too_close` | the 5-hour window resets in less than `min_run_seconds`: no START |
 | `stale_data` | the reading is stale (added to every decision on stale data) |
 | `stale_projected` | START on stale data as a probe (below) |
 | `window_unknown` | stale reading whose 5-hour window has reset: KEEP, no START (below) |
@@ -232,6 +235,27 @@ The rule for a stale reading:
 The cost of a probe is a few minutes of agent work inside a 5-hour window
 that is already open. The code is in `src/spare_change/decide.py` and is
 covered by `tests/test_decide.py` and `tests/test_host_usage.py`.
+
+### Stopping before a reset
+
+A run must end before its 5-hour window resets: an agent still running after
+the reset opens the next window at an arbitrary time. In the first live run
+the dispatcher's last tick before a 17:30:00Z reset was at 17:29:42 and the
+next at 17:35:02, so the agent ran five minutes into the new window. Two rules
+prevent that:
+
+- `reset_imminent` (above) stops a running agent at the last tick from which
+  the next regular tick could land within `reset_margin_seconds` of the reset
+  or after it.
+- The tick sleep is adaptive: the next tick comes after
+  min(`interval_seconds`, seconds until reset - `reset_margin_seconds`), never
+  less than 15 seconds. A tick therefore always lands just before each reset,
+  and a running agent is stopped there. Without a usable reset time (no data,
+  or a reading whose window has already reset) the sleep is `interval_seconds`.
+
+`min_run_seconds` keeps the dispatcher from starting a run that could only
+last a moment. Both rules are covered by `tests/test_reset_overrun.py`, which
+replays the first live run's timeline.
 
 ### From decision to action
 

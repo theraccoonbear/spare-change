@@ -12,7 +12,8 @@
 [dispatcher]
 # Agent that mngr manages and the dispatcher starts and stops. [dispatcher]
 agent_name = "spare-change"
-# Seconds between dispatcher ticks. [dispatcher]
+# Seconds between dispatcher ticks; the tick before a 5-hour reset comes
+# sooner, see reset_margin_seconds. [dispatcher]
 interval_seconds = 300
 # true: log the decision and never start or stop the agent. Env DRY_RUN
 # (true/false) overrides this. [dispatcher]
@@ -55,6 +56,14 @@ max_data_age_minutes = 30
 # A stale reading whose 5-hour window has already reset never starts the agent.
 # [dispatcher]
 probe_minutes = 10
+# A running agent is stopped once the 5-hour window resets within
+# interval_seconds plus this many seconds, and the dispatcher's next tick is
+# pulled in to land this many seconds before each reset, so no run continues
+# into (and opens) the next window. [dispatcher]
+reset_margin_seconds = 60
+# Never start when the 5-hour window resets in less than this many seconds.
+# [dispatcher]
+min_run_seconds = 300
 
 [usage]
 # Quota recorded by the host Claude Code status line

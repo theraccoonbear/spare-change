@@ -21,6 +21,12 @@ Extensions, each with a reason code:
                           weekly used >= weekly_ceiling: no START
     window_used_high      5h used >= start_below_window_used: no START (KEEP)
     weekly_pace_margin    weekly used is not under the margin pace line (KEEP)
+    reset_imminent        the agent is running and the 5h window resets within
+                          interval_seconds + reset_margin_seconds: STOP, so no
+                          later tick finds it running past the reset (which
+                          would open the next window)
+    reset_too_close       the 5h window resets in less than min_run_seconds:
+                          no START (KEEP)
 
 Sources. The reading is the newer of two: mngr usage (refreshed while a mngr
 agent runs) and the host status-line recorder (refreshed while the owner uses
@@ -181,6 +187,10 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
             stops.append("window_not_near_reset")
         if open5 > 0 and u5 >= b.stop_at_window_used:
             stops.append("window_used_cap")
+        if run.running and 0 < open5 <= cfg.dispatcher.interval_seconds + b.reset_margin_seconds:
+            # The next regular tick could land after the reset (or within the
+            # margin before it): stop now so the run never opens the next window.
+            stops.append("reset_imminent")
     if uw > elw:
         stops.append("weekly_ahead_of_pace")
     if uw > b.weekly_ceiling:
@@ -193,6 +203,8 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
         blocks.append("window_unknown")
     if not window_unknown and u5 >= b.start_below_window_used:
         blocks.append("window_used_high")
+    if not window_unknown and 0 < open5 < b.min_run_seconds:
+        blocks.append("reset_too_close")
     if not uw < weekly_pace_line(elw, b.weekly_pace_margin):
         blocks.append("weekly_pace_margin")
     if uw >= b.weekly_ceiling:

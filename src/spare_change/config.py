@@ -133,6 +133,11 @@ class BudgetConfig(_Strict):
     max_run_minutes: int = Field(120, ge=1)
     max_data_age_minutes: int = Field(30, ge=1)
     probe_minutes: int = Field(10, ge=1)
+    # A running agent is stopped once the 5h reset is within interval_seconds
+    # plus this margin, so no tick can land after the reset with it running.
+    reset_margin_seconds: int = Field(60, ge=0)
+    # No START when the 5h window resets in less than this many seconds.
+    min_run_seconds: int = Field(300, ge=0)
 
     @model_validator(mode="after")
     def _order(self) -> BudgetConfig:

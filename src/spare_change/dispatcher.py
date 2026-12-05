@@ -145,6 +145,28 @@ class TickResult:
     line: str
     decision: str = "ERROR"
     action: str = "none"
+    # Seconds until the 5h reset as projected this tick, when known.
+    open5: float | None = None
+
+
+MIN_SLEEP_SECONDS = 15
+
+
+def next_sleep(cfg: Config | None, open5: float | None) -> float:
+    """Seconds until the next tick.
+
+    Normally interval_seconds. While the 5h window is open, the next tick is
+    pulled in so it lands reset_margin_seconds before the reset:
+    min(interval, open5 - margin), never less than MIN_SLEEP_SECONDS. A tick
+    therefore always runs just before each reset, and a running agent is
+    stopped there (decide: reset_imminent). With no usable reset time (no data,
+    or a reading whose window has already reset) the interval is used.
+    """
+    interval = float(cfg.dispatcher.interval_seconds if cfg else 300)
+    if cfg is None or open5 is None or open5 <= 0:
+        return interval
+    pulled = open5 - cfg.budget.reset_margin_seconds
+    return max(float(MIN_SLEEP_SECONDS), min(interval, pulled))
 
 
 def _error(msg: str, out: TextIO) -> TickResult:
@@ -248,7 +270,7 @@ def tick(
     )
     print(line, file=out, flush=True)
     _decision_event(decision, state, action, dry)
-    return TickResult(True, line, decision.decision, action)
+    return TickResult(True, line, decision.decision, action, m.get("open"))
 
 
 def _decision_event(decision: Decision, state: str, action: str, dry: bool) -> None:
@@ -339,7 +361,8 @@ class _Shutdown(Exception):
 
 
 def run_loop() -> int:
-    """Tick every interval_seconds until SIGTERM or SIGINT."""
+    """Tick every interval_seconds (pulled in before a 5h reset, see
+    next_sleep) until SIGTERM or SIGINT."""
     stop = threading.Event()
     critical = {"on": False}
 
@@ -371,21 +394,20 @@ def run_loop() -> int:
         events.emit("dispatcher.started", {"dry_run": cfg.dispatcher.dry_run}, source="dispatcher")
 
         while not stop.is_set():
-            interval = 300
             try:
                 cfg = load_config()
-                interval = cfg.dispatcher.interval_seconds
             except ConfigError:
                 cfg = None
+            open5 = None
             try:
-                tick(cfg, guard_critical=set_critical)
+                open5 = tick(cfg, guard_critical=set_critical).open5
             except _Shutdown:
                 raise
             except Exception as exc:  # keep looping on unexpected failures
                 _error(f"unexpected {type(exc).__name__}: {exc}", sys.stdout)
             if stop.is_set():
                 break
-            stop.wait(interval)
+            stop.wait(next_sleep(cfg, open5))
     except _Shutdown:
         pass
     log("INFO", "stop requested; exiting")
