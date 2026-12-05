@@ -320,7 +320,7 @@ def startup_summary(cfg: Config) -> None:
     if os.environ.get("ANTHROPIC_API_KEY"):
         log(
             "WARN",
-            "ANTHROPIC_API_KEY is set; use the Max login token instead of an API key",
+            "ANTHROPIC_API_KEY is set; use the subscription login token instead of an API key",
         )
     if d.dry_run:
         log(

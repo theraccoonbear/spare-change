@@ -1,7 +1,7 @@
 [project]
 name = "spare-change"
 version = "0.2.0"
-description = "Dispatcher that spends otherwise-unused Claude Max quota on a managed Claude Code agent"
+description = "Dispatcher that spends otherwise-unused Claude subscription quota on a managed Claude Code agent"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [

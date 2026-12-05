@@ -2,7 +2,7 @@
 
 # Spare Change
 
-Uses otherwise-unused Claude Max quota for background work. A dispatcher runs
+Uses otherwise-unused Claude subscription quota for background work. A dispatcher runs
 in a container and starts or stops a Claude Code agent, managed by
 [mngr](https://github.com/imbue-ai/mngr), based on how much of the 5-hour and
 weekly limits is left. The agent triages open issues in the configured repos
@@ -15,15 +15,17 @@ below and `skills/spare-change-triage/SKILL.md`).
 
 - podman with `podman compose` (podman-compose), and `make`. Nothing else is
   needed on the host: tests, lint and formatting run in a container.
-- A Claude Max subscription.
+- A Claude subscription (Pro or Max). It is tested on Max only. Pro is
+  expected to work because the thresholds are percentages of the 5-hour and
+  weekly limits; that expectation is unverified.
 - A GitHub fine-grained token for the configured repos (see below).
 
 ## Setup
 
 1. `make setup` copies `.env.example` to `.env` (if absent) and builds the image.
 2. On any machine with a browser, run `claude setup-token`, then store the
-   token with `make rotate-claude-token` (hidden prompt). It must be a Max
-   login token, never an API key.
+   token with `make rotate-claude-token` (hidden prompt). It must be a
+   subscription login token (Pro or Max), never an API key.
 3. Create a GitHub fine-grained token and store it with `make
    rotate-gh-token`. Limit it to the repos listed in `config.toml`, give it
    the permissions of the highest mode any of them uses (table in "Modes"),

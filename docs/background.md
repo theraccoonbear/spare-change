@@ -3,10 +3,10 @@
 This was the original planning brief, kept for context.
 
 ## Idea
-Use spare Claude Max capacity (quota that would otherwise go unused before the 5-hour window or the weekly limit resets) for background agent work: grooming and fixing issues in the owner's repos first, and opt-in open source projects later.
+Use spare Claude subscription (Pro or Max) capacity (quota that would otherwise go unused before the 5-hour window or the weekly limit resets) for background agent work: grooming and fixing issues in the owner's repos first, and opt-in open source projects later.
 
 ## What we found
-- Max limits: rolling 5-hour window plus weekly limits. "Spare" means headroom close to a reset.
+- Subscription limits (observed on Max): rolling 5-hour window plus weekly limits. "Spare" means headroom close to a reset.
 - Prior art: Imbue's mngr (https://github.com/imbue-ai/mngr), MIT licensed, Python 3.12+.
   - Install: `uv tool install imbue-mngr`
   - Runs agents (Claude Code, Codex) in tmux on local, Docker, Modal, Lima or SSH hosts.
