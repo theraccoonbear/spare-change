@@ -19,6 +19,7 @@ EXPR = "theraccoonbear/exprforge"
 FBR = "theraccoonbear/FunBunRun"
 SIMC = "theraccoonbear/Simcockify"
 SSG = "theraccoonbear/Super-Spaceguy-Shooter"
+SELF = "theraccoonbear/spare-change"
 UNLISTED = "theraccoonbear/some-other-repo"
 
 
@@ -32,6 +33,7 @@ def test_committed_effective_modes():
         EXPR: "comment",
         FBR: "comment",
         SIMC: "comment",
+        SELF: "comment",
         SSG: "triage",
     }
     assert COMMITTED.effective_mode(UNLISTED) == "triage"
