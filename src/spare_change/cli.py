@@ -18,6 +18,7 @@ from spare_change import (
     ghexec,
     guard,
     post,
+    review,
     status,
     tasks,
 )
@@ -109,6 +110,27 @@ def check_config(path: str) -> int:
     return 0
 
 
+def print_post(res: dict, cmd: str) -> int:
+    """Print one post.post result (`task post`, `review approve`); 1 when the
+    labels were not applied."""
+    print(f"comment ({res['action']}): {res['url']}")
+    if res["bot_tag"] != "kept":
+        print(f"bot tag {res['bot_tag']} at post time (the draft file is unchanged)")
+    if res["label_created"]:
+        print(f"label created: {res['label_created']}")
+    print(f"labels added: {', '.join(res['labels']) or 'none'}")
+    if res["labels_already_present"]:
+        print(f"labels already present: {', '.join(res['labels_already_present'])}")
+    if res["labels_skipped"]:
+        print(f"labels skipped (not in the repo, or the opt-in label): "
+              f"{', '.join(res['labels_skipped'])}")  # fmt: skip
+    if res["label_error"]:
+        print(f"spare-change {cmd}: labels not applied: {res['label_error']}",
+              file=sys.stderr)  # fmt: skip
+        return 1
+    return 0
+
+
 def cmd_task(args) -> int:
     cfg = _load()
     if cfg is None:
@@ -162,22 +184,7 @@ def cmd_task(args) -> int:
         except post.PostError as exc:
             print(f"spare-change task post: {exc}", file=sys.stderr)
             return 2
-        print(f"comment ({res['action']}): {res['url']}")
-        if res["bot_tag"] != "kept":
-            print(f"bot tag {res['bot_tag']} at post time (the draft file is unchanged)")
-        if res["label_created"]:
-            print(f"label created: {res['label_created']}")
-        print(f"labels added: {', '.join(res['labels']) or 'none'}")
-        if res["labels_already_present"]:
-            print(f"labels already present: {', '.join(res['labels_already_present'])}")
-        if res["labels_skipped"]:
-            print(f"labels skipped (not in the repo, or the opt-in label): "
-                  f"{', '.join(res['labels_skipped'])}")  # fmt: skip
-        if res["label_error"]:
-            print(f"spare-change task post: labels not applied: {res['label_error']}",
-                  file=sys.stderr)  # fmt: skip
-            return 1
-        return 0
+        return print_post(res, "task post")
     if args.task_cmd == "template":
         _, data = tasks.Store.load()
         cur = data.get("current") or {}
@@ -241,6 +248,84 @@ def cmd_task(args) -> int:
         for row in tasks.progress(cfg):
             print(json.dumps(row))
         return 0
+    return 2
+
+
+# Review commands that change state; they run only in the broker container.
+OWNER_REVIEW = ("approve", "reject", "import")
+
+
+def cmd_review(args) -> int:
+    cfg = _load()
+    if cfg is None:
+        return 2
+    name = f"spare-change review {args.review_cmd}"
+    if args.review_cmd in OWNER_REVIEW and not ghexec.is_broker():
+        print(f"{name}: this is the owner path and runs in the broker container:"
+              f" make review-{args.review_cmd} ...", file=sys.stderr)  # fmt: skip
+        return 2
+    try:
+        if args.review_cmd == "list":
+            for line in review.format_list(review.held_items(cfg, args.repo), clock.now()):
+                print(line)
+            return 0
+        if args.review_cmd == "show":
+            it = review.item(cfg, args.repo, args.issue)
+            print(f"# {it.ref} ({it.status}): {it.title}", file=sys.stderr)
+            try:
+                print(it.draft.read_text(encoding="utf-8", errors="replace"), end="")
+            except OSError:
+                print(f"{name}: comment draft {it.draft} cannot be read", file=sys.stderr)
+                return 1
+            if args.report:
+                print(f"\n----- report: {it.report} -----\n")
+                try:
+                    print(it.report.read_text(encoding="utf-8", errors="replace"), end="")
+                except (OSError, AttributeError):
+                    print(f"{name}: report {it.report} cannot be read", file=sys.stderr)
+                    return 1
+            return 0
+        if args.review_cmd == "approve":
+            rc = 0
+            for a in review.approve(cfg, args.repo, args.issue, force=args.force):
+                if a.error:
+                    print(f"{name}: {a.repo}#{a.number}: {a.error}", file=sys.stderr)
+                    rc = max(rc, 2)
+                    continue
+                print(f"{a.repo}#{a.number}:")
+                if a.forced:
+                    print("posted with --force despite check-comment problems")
+                rc = max(rc, print_post(a.result, "review approve"))
+            return rc
+        if args.review_cmd == "reject":
+            review.reject(cfg, args.repo, args.issue, args.reason)
+            print(f"{args.repo}#{args.issue}: rejected; not posted (make retriage queues it again)")
+            return 0
+        if args.review_cmd == "export":
+            if args.dir == "-":
+                names = review.export_tar(cfg, sys.stdout.buffer, clock.now(), args.repo)
+            else:
+                names = review.export_dir(cfg, Path(args.dir).expanduser(), args.repo)
+            drafts = [n for n in names if n.endswith(".comment.md")]
+            where = "stdout (tar)" if args.dir == "-" else args.dir
+            print(f"exported {len(drafts)} draft(s) to {where}", file=sys.stderr)
+            return 0
+        if args.review_cmd == "import":
+            if args.dir == "-":
+                files = review.read_tar(sys.stdin.buffer)
+            else:
+                files = review.read_dir(Path(args.dir).expanduser())
+            res = review.import_drafts(cfg, files)
+            for w in res.warnings:
+                print(f"warning: {w}", file=sys.stderr)
+            for n in res.imported:
+                print(f"imported: {n}")
+            for n in res.unchanged:
+                print(f"unchanged: {n}")
+            return 0
+    except review.ReviewError as exc:
+        print(f"{name}: {exc}", file=sys.stderr)
+        return 1 if args.review_cmd == "import" else 2
     return 2
 
 
@@ -398,6 +483,29 @@ def build_parser() -> argparse.ArgumentParser:
     tsub.add_parser("reports", help="list triage reports")
     tsub.add_parser("progress", help="per-repo triage progress as JSON lines")
     t.set_defaults(func=cmd_task)
+
+    rv = sub.add_parser("review", help="owner's inbox for held grooming drafts")
+    rsub = rv.add_subparsers(dest="review_cmd", required=True)
+    rl = rsub.add_parser("list", help="held drafts: age, words, check-comment, ready, title")
+    rl.add_argument("--repo", help="only this repo")
+    rs = rsub.add_parser("show", help="print a draft (and the report with --report)")
+    rs.add_argument("repo")
+    rs.add_argument("issue", type=int)
+    rs.add_argument("--report", action="store_true", help="also print the triage report")
+    ra = rsub.add_parser("approve", help="owner: post held drafts (the task post path)")
+    ra.add_argument("repo")
+    ra.add_argument("issue", type=int, nargs="+")
+    ra.add_argument("--force", action="store_true", help="post drafts failing check-comment")
+    rj = rsub.add_parser("reject", help="owner: mark a held draft rejected; never posted")
+    rj.add_argument("repo")
+    rj.add_argument("issue", type=int)
+    rj.add_argument("--reason", required=True)
+    rx = rsub.add_parser("export", help="write held drafts to DIR ('-': a tar stream on stdout)")
+    rx.add_argument("--repo", help="only this repo")
+    rx.add_argument("dir")
+    ri = rsub.add_parser("import", help="owner: replace held drafts from DIR ('-': tar on stdin)")
+    ri.add_argument("dir")
+    rv.set_defaults(func=cmd_review)
 
     e = sub.add_parser("event", help="event log")
     esub = e.add_subparsers(dest="event_cmd", required=True)
