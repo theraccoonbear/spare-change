@@ -17,6 +17,8 @@ case "${1:-}" in
         ;;
 esac
 
+timeout 60 docker buildx version </dev/null
+timeout 60 docker build --help </dev/null | grep -- --build-context
 timeout 900 docker build --target dev -t "$image" -f Containerfile . </dev/null
 
 case "$1" in
