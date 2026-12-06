@@ -33,8 +33,9 @@ below and `skills/spare-change-triage/SKILL.md`).
    and an expiry of 90 days. The agent posts as the owner of this token;
    there is no separate bot account. Both tokens are podman secrets; see
    "Secrets".
-4. Review `config.toml` (walkthrough below). `make config` validates it inside
-   the container.
+4. Review `config.toml` (walkthrough below). `make check-config` validates
+   it in the image (no host Python, no running service); `make config`
+   validates and prints it inside the running container.
 5. `make up` starts the dispatcher, in dry run by default.
 6. `make agent` registers the agent with the GitHub broker and creates the
    mngr agent (it does not attach). The agent is told
@@ -132,9 +133,43 @@ Simcockify are `comment`; Super-Spaceguy-Shooter is `triage` with
 `max_mode = "triage"`. No repo is in draft-pr mode. `spare-change status`
 shows each repo's effective mode.
 
+Before restarting, check the edit: `make check-config` (or `make
+check-config CONFIG=path/to/file.toml`) runs `spare-change config --check`
+in the image with the dispatcher's own loader, and prints `OK` with the
+file's short sha256, or `INVALID:` and the redacted error (exit 1).
+
 After editing, run `make restart`. The dispatcher re-reads the file every
 tick, but a single-file bind mount can keep showing the old file when an
 editor replaces it instead of writing in place.
+
+A file that fails to load or validate does not stop a running dispatcher: it
+keeps running on the last config that loaded, writes an `error` event (with
+`where: config`, the validation message and the file's sha256) per distinct
+bad file content, and `spare-change status` shows the problem (when the file
+does not load, status runs on the dispatcher's last good config and exits
+1). Once the file is valid again the dispatcher uses it from the next tick
+and writes a `config.reloaded` event. At startup there is no last good
+config, so a bad file still stops the dispatcher. The state is in
+`~/.spare-change/config.json`; config.toml holds no secrets.
+
+While the file is invalid the dispatcher fails safe. The broken edit may have
+been meant to tighten the rules (`pause_until`, a lower ceiling, a repo
+switched to triage or removed), so the looser last good config is used only
+to stop, never to start:
+
+- No START, resume or probe start: a START becomes KEEP with reason
+  `config_invalid`.
+- A running agent is stopped at the next tick (STOP, reason
+  `config_invalid`), since what the owner wants it to do is unknown. A tick
+  that errors or finds no usage data stops it too (`agent.stopped` with
+  reasons `config_invalid` and `tick_error` or `nodata`, `failsafe: true`).
+- Every STOP rule of the last good config still applies (`run_time_cap` and
+  its cooldown, `reset_imminent`, `window_used_cap`, `paused`, the fail-safe
+  stop before a reset, and the rest). `dry_run` only logs, as always.
+- The `error` event (`reminder: true`) and an ERROR log line are repeated
+  every hour until the file loads again.
+- The host status line shows `⚠ spare-change config invalid` (see "Host
+  quota recorder").
 
 ## Modes
 
@@ -236,6 +271,7 @@ Extensions:
 | `run_time_cap` | the current run is longer than `max_run_minutes`: STOP, and no START until the 5-hour window the run started in resets (no wait if that window has already reset) |
 | `reset_imminent` | the agent is running and the 5-hour window resets within `interval_seconds` + `reset_margin_seconds`: STOP, so it never runs into (and opens) the next window |
 | `reset_too_close` | the 5-hour window resets in less than `min_run_seconds`: no START |
+| `config_invalid` | config.toml does not load and the dispatcher runs on its last good config: no START, a running agent is stopped (see "config.toml walkthrough") |
 | `open_window_hours` | inside `open_window_hours`: START on an unknown window, or the near-reset gate waived (see "Open window hours") |
 | `outside_open_window_hours` | added to `window_unknown` outside `open_window_hours` (when it is set) |
 | `stale_data` | the reading is stale (added to every decision on stale data) |
@@ -335,10 +371,24 @@ prevent that:
   less than 15 seconds. A tick therefore always lands just before each reset,
   and a running agent is stopped there. Without a usable reset time (no data,
   or a reading whose window has already reset) the sleep is `interval_seconds`.
+- A tick that fails (mngr or the quota source erroring, for example) or finds
+  no usage data aims at the last known reset instead, so it is still pulled
+  in. After an error the sleep is also at most a backoff of
+  min(`interval_seconds`, 60 s), doubled per consecutive error up to
+  `interval_seconds`. When such a tick lands within `interval_seconds` +
+  `reset_margin_seconds` of the last known reset (the `reset_imminent`
+  threshold) and the agent is running, or its state cannot be read, the
+  dispatcher stops it as `reset_imminent` would (`agent.stopped` with reasons
+  `reset_imminent`, `tick_error` or `nodata`, and `failsafe: true`). An
+  unreadable state triggers this stop once per reset; `dry_run` only logs it.
+  A failed stop is retried on every following tick until the reset passes.
+  With no reset ever seen the dispatcher cannot know when to stop, and only
+  the backoff applies.
 
 `min_run_seconds` keeps the dispatcher from starting a run that could only
 last a moment. Both rules are covered by `tests/test_reset_overrun.py`, which
-replays the first live run's timeline.
+replays the first live run's timeline; `tests/test_dispatcher_resilience.py`
+and the error sweep in `tests/test_cap_sweep.py` cover failed ticks.
 
 ### From decision to action
 
@@ -461,6 +511,38 @@ cp ~/.claude/settings.json.bak-spare-change-<timestamp> ~/.claude/settings.json
 Then delete `~/.local/state/spare-change/host-usage` if wanted, and set
 `host_usage_file = ""` in `config.toml` (or leave it; a missing file is
 ignored).
+
+### Config warning on the status line
+
+The recorder also prints `⚠ spare-change config invalid` at the start of the
+status line while the dispatcher reports that `config.toml` does not load.
+
+The channel is one small file the dispatcher writes on every tick (and at
+startup, also when it exits on a bad file):
+`~/.local/state/spare-change/dispatcher/dispatcher-status.json`, mounted
+`:rw,z,U` at `/var/lib/spare-change/dispatcher` (env
+`SPARE_CHANGE_DISPATCHER_STATUS` in `compose.yaml` names the file). It is the
+only host dir the container writes to; the host usage dir stays read-only.
+
+```
+{"config_ok": false, "error_hash": "<16 hex>", "since": "<ISO time>", "updated_at": <epoch>}
+```
+
+`error_hash` is the short sha256 of the bad file (as `make check-config` and
+the `error` event show it), `since` when the config became invalid; with a
+valid config both are `null`. Nothing else is written. The file is mode 644,
+written atomically. `make host-dir` (run by `make up`) creates the dir with
+mode 0755. Rootless podman maps the container user to a subordinate uid that
+cannot write a dir owned by the host user, so the mount has `U`: podman
+chowns the dir (and its contents) to that uid when the container starts. The
+mode stays 0755, so the host user can still read the file; with 0700 it could
+not. To delete the dir or the file from the host afterwards, use
+`podman unshare rm -r ~/.local/state/spare-change/dispatcher`.
+
+On each render the recorder reads the file with one `jq` call. When
+`config_ok` is false it shows the warning, with ` (stale)` added if
+`updated_at` is more than 2 hours old (the dispatcher may be down). A missing,
+unreadable or malformed file, or a valid config, shows nothing.
 
 ## Triage work loop
 
@@ -599,7 +681,10 @@ place. Set `attribution_label = ""` to turn this off.
 `~/.spare-change/events.jsonl` is an append-only log, one JSON object per line:
 `{"ts", "type", "source", "data"}`. Types include `dispatcher.decision`
 (written only when the decision, action or reasons change, plus an hourly
-heartbeat), `dispatcher.started`, `dispatcher.stopped`, `agent.created`,
+heartbeat), `dispatcher.started`, `dispatcher.stopped`, `config.reloaded`
+(config.toml loads again after a bad edit; while it is bad, an `error` event
+with `where: config` is written per bad content and repeated hourly),
+`agent.created`,
 `agent.started`, `agent.stopped` (with reasons), `task.picked`, `task.done`
 (with the report path, status `done` or `held`, and whether a comment was
 posted), `task.posted` (the owner posted a held draft), `issue.commented`
@@ -615,11 +700,12 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 
 | Make target | Runs |
 | --- | --- |
-| `make up`, `down`, `restart`, `logs` | compose lifecycle (`up` also creates the host usage dir) |
+| `make up`, `down`, `restart`, `logs` | compose lifecycle (`up` also creates the host dirs, via `make host-dir`) |
 | `make build`, `fetch-claude` | fetch the pinned Claude Code binary into the host cache if needed, then build the image from it (see "Building the image") |
 | `make status` | `spare-change status`: config (secrets shown only as set/unset), usage, decision with reasons, agent state, triage progress |
 | `make tick` | `spare-change dispatch --once`, one tick now |
 | `make config` | `spare-change config`, validate and print the config |
+| `make check-config [CONFIG=path]` | `spare-change config --check -` in the image on `config.toml` (or `path`): `OK` or the redacted error; no running service needed |
 | `make agent` | `scripts/agent-create.sh`: register the dispatcher's agent with the broker, then `spare-change agent create` |
 | `make agent-held NAME=N ISSUE=OWNER/REPO#N` | a held one-issue run (see "Held runs"); `scripts/agent-create.sh` also takes `--model M` |
 | `make agent-revoke NAME=N`, `make broker-list` | revoke an agent's capability; list registered identities (never the capabilities) |

@@ -21,7 +21,7 @@ from spare_change import (
     status,
     tasks,
 )
-from spare_change.config import ConfigError, load_config
+from spare_change.config import ConfigError, config_from_bytes, load_config, read_config_bytes
 
 
 def _load():
@@ -71,16 +71,41 @@ def cmd_dispatch(args) -> int:
 
 def cmd_status(args) -> int:
     cfg = _load()
-    if cfg is None:
+    if cfg is not None:
+        return status.render(cfg, sys.stdout)
+    # config.toml does not load. A running dispatcher keeps its last good
+    # config (dispatcher.ConfigKeeper): show the status under that one.
+    good = dispatcher.last_good_config(dispatcher.read_config_state())
+    if good is None:
         return 2
-    return status.render(cfg, sys.stdout)
+    status.render(good, sys.stdout, config_invalid=True)
+    return 1
 
 
 def cmd_config(args) -> int:
+    if args.check is not None:
+        return check_config(args.check)
     cfg = _load()
     if cfg is None:
         return 2
     print(json.dumps(cfg.model_dump(), indent=2))
+    return 0
+
+
+def check_config(path: str) -> int:
+    """`spare-change config --check PATH` (`-`: stdin): validate a config
+    file with the dispatcher's loader. Prints OK and the short sha256 the
+    dispatcher reports (error_hash), or INVALID and the redacted error."""
+    try:
+        if path == "-":
+            where, raw = "<stdin>", sys.stdin.buffer.read()
+        else:
+            where, raw = read_config_bytes(path)
+        config_from_bytes(raw, where)
+    except ConfigError as exc:
+        print(f"INVALID: {events.redact(str(exc))}")
+        return 1
+    print(f"OK: {where} (sha256 {dispatcher.config_digest(raw)})")
     return 0
 
 
@@ -295,6 +320,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_status)
 
     c = sub.add_parser("config", help="validate the config and print it as JSON")
+    c.add_argument(
+        "--check",
+        metavar="PATH",
+        help="only validate PATH ('-' for stdin) and print OK or the error",
+    )
     c.set_defaults(func=cmd_config)
 
     t = sub.add_parser("task", help="work selection for the agent")

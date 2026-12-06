@@ -32,6 +32,11 @@ Extensions, each with a reason code:
                           would open the next window)
     reset_too_close       the 5h window resets in less than min_run_seconds:
                           no START (KEEP)
+    config_invalid        config.toml does not load or validate and the
+                          dispatcher runs on its last good config
+                          (apply_config_invalid): never START, and a running
+                          agent is stopped (STOP); every other STOP still
+                          applies under the last good config
 
 Sources. The reading is the newer of two: mngr usage (refreshed while a mngr
 agent runs) and the host status-line recorder (refreshed while the owner uses
@@ -240,6 +245,30 @@ def weekly_pace_line(elw: float, margin: float) -> float:
 
 def no_data() -> Decision:
     return Decision(NODATA, ["nodata"])
+
+
+CONFIG_INVALID = "config_invalid"
+
+
+def apply_config_invalid(decision: Decision, running: bool) -> Decision:
+    """The decision while config.toml is invalid and `decision` was made
+    under the last good config.
+
+    The edit that broke the file may have been meant to tighten the rules
+    (pause, a lower ceiling, a repo removed), so the looser last good config
+    may not START anything: a START becomes KEEP (no probe). A running agent
+    is stopped, since what the owner wants it to do is unknown. A STOP stays
+    a STOP with its own reasons (run_time_cap keeps its cooldown); NODATA is
+    unchanged. config_invalid is the first reason of every decision it
+    touches."""
+    if decision.decision == NODATA:
+        return decision
+    reasons = [CONFIG_INVALID, *(r for r in decision.reasons if r != CONFIG_INVALID)]
+    if decision.decision == STOP:
+        return Decision(STOP, reasons, decision.metrics)
+    if running:
+        return Decision(STOP, reasons, decision.metrics)
+    return Decision(KEEP, reasons, decision.metrics)
 
 
 def decide_schedule_only(cfg: Config, now: float, run: RunInfo | None = None) -> Decision:
