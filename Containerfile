@@ -2,7 +2,7 @@
 #
 # Stages:
 #   uv         the uv binary
-#   claude-dl  downloads and verifies the pinned Claude Code binary
+#   claude-dl  verifies the pinned Claude Code binary from the "claude" context
 #   gh-dl      downloads and verifies the pinned GitHub CLI (gh)
 #   app-build  installs the spare-change package into a venv from uv.lock
 #   dev        dev tools (pytest, ruff) plus the sources; used by make test/lint
@@ -11,19 +11,16 @@ ARG UV_VERSION=0.13.12
 ARG BASE_IMAGE=docker.io/library/python:3.12-slim-bookworm
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
-# Download stage: fetches the pinned Claude Code binary and verifies its
-# sha256. The checksum comes from the release manifest for linux-x64 (glibc):
-# https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/manifest.json
-# When bumping CLAUDE_CODE_VERSION, update CLAUDE_CODE_SHA256 as well.
+# Claude Code stage: nothing is downloaded here. The pinned binary comes from
+# an additional build context named "claude", a host cache dir filled once per
+# version by scripts/fetch-claude.sh; `make build` passes it with
+# --build-context claude=DIR. Version and sha256 live in claude.version and
+# arrive as build args (no defaults, so a build without them fails). The
+# sha256 is checked again here.
 FROM ${BASE_IMAGE} AS claude-dl
-ARG CLAUDE_CODE_VERSION=2.1.335
-ARG CLAUDE_CODE_SHA256=bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
-        -o /claude \
-        "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-x64/claude" \
+ARG CLAUDE_CODE_SHA256
+COPY --from=claude claude /claude
+RUN test -n "${CLAUDE_CODE_SHA256}" \
     && echo "${CLAUDE_CODE_SHA256}  /claude" | sha256sum -c - \
     && chmod 755 /claude
 
@@ -91,7 +88,7 @@ ARG MNGR_VERSION=0.3.1
 ARG MNGR_USAGE_VERSION=0.2.1
 ARG MNGR_CLAUDE_VERSION=0.3.1
 ARG MNGR_CLAUDE_USAGE_VERSION=0.2.1
-ARG CLAUDE_CODE_VERSION=2.1.335
+ARG CLAUDE_CODE_VERSION
 ARG GH_VERSION=2.105.0
 ARG AGENT_UID=1000
 
@@ -119,9 +116,10 @@ RUN uv tool install "imbue-mngr==${MNGR_VERSION}" \
     && chmod -R a+rX /opt/uv
 
 # Claude Code: pinned standalone binary from the claude-dl stage. The build
-# fails if the installed version differs from CLAUDE_CODE_VERSION.
+# fails if CLAUDE_CODE_VERSION is unset or differs from the installed version.
 COPY --from=claude-dl /claude /opt/claude/claude
-RUN ln -s /opt/claude/claude /usr/local/bin/claude \
+RUN test -n "${CLAUDE_CODE_VERSION}" \
+    && ln -s /opt/claude/claude /usr/local/bin/claude \
     && claude --version | grep -q "^${CLAUDE_CODE_VERSION} "
 
 # GitHub CLI: pinned release binary from the gh-dl stage, at /usr/bin/gh where

@@ -1,0 +1,9 @@
+# Pinned Claude Code release: the single source of truth for its version and
+# checksum. Read by scripts/fetch-claude.sh and included by the Makefile, which
+# passes both to the Containerfile as build args.
+#
+# CLAUDE_CODE_SHA256 is the linux-x64 (glibc) checksum from the release manifest:
+# https://downloads.claude.ai/claude-code-releases/<version>/manifest.json
+# Bump both lines together.
+CLAUDE_CODE_VERSION=2.1.335
+CLAUDE_CODE_SHA256=bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848

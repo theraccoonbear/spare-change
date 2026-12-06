@@ -1,6 +1,10 @@
 CONTAINER ?= podman
 COMPOSE ?= $(CONTAINER) compose
 SVC := spare-change
+# The image both compose services run. Override to build a test tag.
+IMAGE ?= localhost/spare-change:latest
+# CLAUDE_CODE_VERSION and CLAUDE_CODE_SHA256: the pinned Claude Code release.
+include claude.version
 DEV_IMAGE := localhost/spare-change-dev:latest
 DEV_RUN := $(CONTAINER) run --rm --network=none $(DEV_IMAGE)
 BROKER := broker
@@ -8,17 +12,15 @@ EXEC := $(COMPOSE) exec -T $(SVC)
 BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
 SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
 	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh \
-	scripts/gitleaks.sh scripts/pre-commit.sh
+	scripts/gitleaks.sh scripts/pre-commit.sh scripts/fetch-claude.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
 # Written by the dispatcher (dispatcher-status.json), read by the recorder.
 DISPATCHER_DIR := $(HOME)/.local/state/spare-change/dispatcher
-# The runtime image, for check-config.
-IMAGE := localhost/spare-change:latest
 CONFIG ?= config.toml
 
 .DEFAULT_GOAL := help
-.PHONY: help setup host-dir build up down restart logs status tick config check-config shell \
+.PHONY: help setup host-dir fetch-claude build up down restart logs status tick config check-config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post \
 	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
 	hooks leaks
@@ -43,7 +45,7 @@ leaks: ## Scan the full git history for secrets with gitleaks (no network)
 
 setup: host-dir ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env
-	$(COMPOSE) build
+	$(MAKE) build
 
 # DISPATCHER_DIR is mode 0777: rootless podman maps the container user to a
 # subordinate uid, which cannot write a dir owned by the host user. It holds
@@ -52,8 +54,14 @@ host-dir: ## Create the host dirs compose mounts (host usage read-only, dispatch
 	@mkdir -p $(HOST_USAGE_DIR) $(DISPATCHER_DIR)
 	@chmod 0777 $(DISPATCHER_DIR)
 
-build: ## Build the image
-	$(COMPOSE) build
+fetch-claude: ## Download the pinned Claude Code binary to the host cache (once per version)
+	scripts/fetch-claude.sh
+
+build: fetch-claude ## Build the image from the cached Claude Code binary (no download in the build)
+	$(CONTAINER) build -f Containerfile -t $(IMAGE) \
+		--build-context claude="$$(scripts/fetch-claude.sh --print-dir)" \
+		--build-arg CLAUDE_CODE_VERSION=$(CLAUDE_CODE_VERSION) \
+		--build-arg CLAUDE_CODE_SHA256=$(CLAUDE_CODE_SHA256) .
 
 up: host-dir ## Start the broker and dispatcher containers in the background
 	$(COMPOSE) up -d
