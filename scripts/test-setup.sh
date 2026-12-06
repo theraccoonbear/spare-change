@@ -17,6 +17,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 test_bash=${SC_TEST_BASH:-$BASH}
 work=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/sc-test-setup.XXXXXX")
+# Normalise the path (macOS TMPDIR ends in "/"), as setup.sh's own pwd does.
+work=$(cd "$work" && pwd)
 trap 'rm -rf "$work"' EXIT
 
 # Fake token values. Not real tokens; only their absence from output matters.

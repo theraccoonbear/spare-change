@@ -273,7 +273,7 @@ for pair in "image store:${store:-}" "Claude Code cache:$cache_root"; do
     label=${pair%%:*}
     path=${pair#*:}
     # Docker Desktop and podman machine keep the store inside a VM.
-    [ -n "$path" ] && [ "${path#/}" != "$path" ] || continue
+    case "$path" in /*) ;; *) continue ;; esac
     free=$(sc_free_mib "$path")
     case "$free" in "" | *[!0-9]*) continue ;; esac
     if [ "$free" -lt 1024 ]; then
