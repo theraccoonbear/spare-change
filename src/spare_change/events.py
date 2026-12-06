@@ -22,6 +22,7 @@ KNOWN_TYPES = (
     "dispatcher.decision",
     "dispatcher.started",
     "dispatcher.stopped",
+    "config.reloaded",
     "agent.created",
     "agent.started",
     "agent.stopped",

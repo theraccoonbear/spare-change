@@ -15,9 +15,12 @@ SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh
 	scripts/gitleaks.sh scripts/pre-commit.sh scripts/fetch-claude.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
+# Written by the dispatcher (dispatcher-status.json), read by the recorder.
+DISPATCHER_DIR := $(HOME)/.local/state/spare-change/dispatcher
+CONFIG ?= config.toml
 
 .DEFAULT_GOAL := help
-.PHONY: help setup host-dir fetch-claude build up down restart logs status tick config shell \
+.PHONY: help setup host-dir fetch-claude build up down restart logs status tick config check-config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post retriage \
 	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
 	hooks leaks
@@ -44,8 +47,13 @@ setup: host-dir ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env
 	$(MAKE) build
 
-host-dir: ## Create the host usage dir that compose mounts read-only
+# DISPATCHER_DIR is created mode 0755. compose mounts it with :U, so podman
+# chowns it to the container user's (subordinate) uid at each start; 0755
+# keeps it traversable for the host user, who reads the 0644 status file.
+# 0700 would lock the host user out. Once chowned it is left as it is.
+host-dir: ## Create the host dirs compose mounts (host usage read-only, dispatcher status rw)
 	@mkdir -p $(HOST_USAGE_DIR)
+	@test -d $(DISPATCHER_DIR) || mkdir -p -m 0755 $(DISPATCHER_DIR)
 
 fetch-claude: ## Download the pinned Claude Code binary to the host cache (once per version)
 	scripts/fetch-claude.sh
@@ -78,6 +86,10 @@ tick: ## Run one dispatcher tick now (honours dry_run)
 
 config: ## Validate config.toml inside the container and print it
 	$(EXEC) spare-change config
+
+check-config: ## Validate a config file in the image, no service needed: make check-config [CONFIG=path]
+	$(CONTAINER) run --rm -i --network=none --entrypoint spare-change $(IMAGE) \
+		config --check - < $(CONFIG)
 
 shell: ## Open a login shell in the running container (guard wrappers on PATH)
 	$(COMPOSE) exec $(SVC) bash -l

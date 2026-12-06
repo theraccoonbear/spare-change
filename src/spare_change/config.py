@@ -294,19 +294,24 @@ def parse_config(data: dict, source: str = "<config>") -> Config:
         raise ConfigError(f"invalid config {source}:\n{_format_validation(exc)}") from None
 
 
-def load_config(path: Path | str | None = None, env: dict[str, str] | None = None) -> Config:
-    """Load and validate the config. Env DRY_RUN (true/false) overrides dry_run."""
-    env = os.environ if env is None else env
+def read_config_bytes(path: Path | str | None = None) -> tuple[Path, bytes]:
+    """The config path and its raw bytes. Raises ConfigError when unreadable."""
     p = Path(path) if path else config_path()
     try:
-        raw = p.read_bytes()
+        return p, p.read_bytes()
     except OSError as exc:
         raise ConfigError(f"cannot read config {p}: {exc.strerror or exc}") from None
+
+
+def config_from_bytes(raw: bytes, path: Path | str, env: dict[str, str] | None = None) -> Config:
+    """Parse and validate config bytes read from `path`. Env DRY_RUN
+    (true/false) overrides dry_run."""
+    env = os.environ if env is None else env
     try:
         data = tomllib.loads(raw.decode("utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"cannot parse config {p}: {exc}") from None
-    cfg = parse_config(data, str(p))
+        raise ConfigError(f"cannot parse config {path}: {exc}") from None
+    cfg = parse_config(data, str(path))
     override = env.get("DRY_RUN")
     if override is not None and override != "":
         if override not in ("true", "false"):
@@ -314,3 +319,9 @@ def load_config(path: Path | str | None = None, env: dict[str, str] | None = Non
         dispatcher = cfg.dispatcher.model_copy(update={"dry_run": override == "true"})
         cfg = cfg.model_copy(update={"dispatcher": dispatcher})
     return cfg
+
+
+def load_config(path: Path | str | None = None, env: dict[str, str] | None = None) -> Config:
+    """Load and validate the config. Env DRY_RUN (true/false) overrides dry_run."""
+    p, raw = read_config_bytes(path)
+    return config_from_bytes(raw, p, env)

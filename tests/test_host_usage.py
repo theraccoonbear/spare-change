@@ -266,3 +266,79 @@ def test_recorder_null_rate_limits_writes_nothing(tmp_path):
     assert res.returncode == 0
     assert res.stdout.strip() == "Opus"
     assert not (home / ".local/state/spare-change/host-usage/latest.json").exists()
+
+
+# --- the recorder's config warning (dispatcher-status.json) -------------------------
+
+WARN = "⚠ spare-change config invalid"
+FUTURE = 4_102_444_800  # 2100-01-01: never older than the 2 h staleness limit
+
+
+def with_status(tmp_path, content: str | None) -> Path:
+    home = tmp_path / "h"
+    home.mkdir()
+    if content is not None:
+        d = home / ".local/state/spare-change/dispatcher"
+        d.mkdir(parents=True)
+        (d / "dispatcher-status.json").write_text(content)
+    return home
+
+
+def status_doc(ok: bool, updated_at=FUTURE) -> str:
+    return json.dumps(
+        {
+            "config_ok": ok,
+            "error_hash": None if ok else "0123456789abcdef",
+            "since": None if ok else "2026-12-06T10:00:00Z",
+            "updated_at": updated_at,
+        }
+    )
+
+
+PAYLOAD = {"model": {"display_name": "Opus"}}
+
+
+@pytest.mark.skipif(not _has_jq(), reason="jq not installed")
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        (status_doc(False), f"{WARN} Opus"),
+        (status_doc(False, updated_at=0), f"{WARN} (stale) Opus"),
+        (status_doc(False, updated_at="soon"), f"{WARN} (stale) Opus"),
+        (status_doc(True), "Opus"),
+        (status_doc(True, updated_at=0), "Opus"),
+        (None, "Opus"),
+        ('{"config_ok": false, "updated_at": ', "Opus"),
+        ("not json", "Opus"),
+        ("[false]", "Opus"),
+        ('{"config_ok": "false"}', "Opus"),
+        ("", "Opus"),
+    ],
+    ids=[
+        "invalid",
+        "invalid-stale",
+        "invalid-bad-time",
+        "valid",
+        "valid-old",
+        "missing",
+        "truncated",
+        "not-json",
+        "array",
+        "string-flag",
+        "empty",
+    ],
+)
+def test_recorder_config_warning(tmp_path, content, expected):
+    home = with_status(tmp_path, content)
+    res = run_recorder(home, PAYLOAD)
+    assert res.returncode == 0
+    assert res.stdout == expected + "\n"
+    assert res.stderr == ""
+
+
+@pytest.mark.skipif(not _has_jq(), reason="jq not installed")
+def test_recorder_config_warning_prefixes_the_next_status_line(tmp_path):
+    home = with_status(tmp_path, status_doc(False))
+    res = run_recorder(home, PAYLOAD, env={"SPARE_CHANGE_STATUSLINE_NEXT": "echo mine; exit 3"})
+    assert res.returncode == 3
+    assert res.stdout == f"{WARN} mine\n"
