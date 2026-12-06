@@ -5,18 +5,20 @@ SVC := spare-change
 IMAGE ?= localhost/spare-change:latest
 # CLAUDE_CODE_VERSION and CLAUDE_CODE_SHA256: the pinned Claude Code release.
 include claude.version
-DEV_IMAGE := localhost/spare-change-dev:latest
+# The dev image tag test, lint and fmt run in. Override from the environment or as a make argument.
+DEV_IMAGE ?= localhost/spare-change-dev:latest
 DEV_RUN := $(CONTAINER) run --rm --network=none $(DEV_IMAGE)
 BROKER := broker
 EXEC := $(COMPOSE) exec -T $(SVC)
 BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
 SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
 	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh \
-	scripts/gitleaks.sh scripts/pre-commit.sh scripts/fetch-claude.sh
+	scripts/gitleaks.sh scripts/pre-commit.sh scripts/fetch-claude.sh \
+	scripts/test-makefile-env.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
-HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
+HOST_USAGE_DIR ?= $(HOME)/.local/state/spare-change/host-usage
 # Written by the dispatcher (dispatcher-status.json), read by the recorder.
-DISPATCHER_DIR := $(HOME)/.local/state/spare-change/dispatcher
+DISPATCHER_DIR ?= $(HOME)/.local/state/spare-change/dispatcher
 CONFIG ?= config.toml
 
 .DEFAULT_GOAL := help
