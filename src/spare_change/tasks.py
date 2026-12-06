@@ -37,10 +37,9 @@ import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import events, ghexec, paths, templates
+from spare_change import clock, events, ghexec, paths, templates
 from spare_change.config import Config, RepoConfig, mode_at_least
 from spare_change.guard import REAL, TRIAGE_MARKER, hold_writes
 
@@ -503,11 +502,9 @@ def render_template(task: dict) -> str:
         title=task.get("title", "TITLE"),
         url=task.get("url", "URL"),
         updated_at=task.get("updated_at", ""),
-        date=datetime.now(UTC).strftime("%Y-%m-%d"),
+        date=clock.day(clock.now()),
     )
 
 
 def render_comment_template() -> str:
-    return templates.render(
-        "triage-comment.md", marker=TRIAGE_MARKER, date=datetime.now(UTC).strftime("%Y-%m-%d")
-    )
+    return templates.render("triage-comment.md", marker=TRIAGE_MARKER, date=clock.day(clock.now()))

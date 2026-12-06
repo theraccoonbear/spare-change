@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,13 +27,8 @@ TASK = {
 
 
 @pytest.fixture(autouse=True)
-def _date(monkeypatch):
-    class Fixed(tasks.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 12, 5, tzinfo=tz)
-
-    monkeypatch.setattr(tasks, "datetime", Fixed)
+def _date(fixed_clock):
+    fixed_clock.t = datetime(2026, 12, 5, tzinfo=UTC).timestamp()
 
 
 def test_report_template_identical():

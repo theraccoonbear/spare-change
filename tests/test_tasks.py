@@ -9,6 +9,10 @@ from spare_change import tasks
 from spare_change.config import parse_config
 from spare_change.guard import REAL
 
+# Broker, guard and task code stamps events and dates with the entry-point
+# clock (spare_change.clock.now); a fixed time is injected for every test.
+pytestmark = pytest.mark.usefixtures("fixed_clock")
+
 CFG = parse_config(
     {
         "repos": [

@@ -44,7 +44,9 @@ def expected_action(state: str, decision: str) -> str:
 
 
 @pytest.fixture
-def once(run_cli, monkeypatch, mngr_record):
+def once(run_cli, monkeypatch, mngr_record, fixed_clock):
+    # The CLI is an entry point: it reads spare_change.clock.now, fixed here.
+    # A snapshot with a numeric "now" is evaluated at that time instead.
     def _once(fixture: str, state: str, dry_run: str = "true"):
         monkeypatch.setenv("DRY_RUN", dry_run)
         rc, out, err = run_cli(
@@ -152,7 +154,7 @@ def _stub(path: Path, body: str) -> None:
 
 
 @pytest.mark.usefixtures("legacy_config")
-def test_mngr_usage_stderr_warning_ignored(run_cli, monkeypatch, tmp_path):
+def test_mngr_usage_stderr_warning_ignored(run_cli, monkeypatch, tmp_path, fixed_clock):
     stub = tmp_path / "bin" / "mngr-warn"
     _stub(
         stub,

@@ -1,0 +1,14 @@
+timestamp=2026-12-05T16:58:28Z decision=STOP state=STOPPED action=none dry_run=false reasons=window_not_near_reset el5=89.5 u5=37 open=1896 elw=47.6 uw=12 age=33 src=mngr
+timestamp=2026-12-05T17:03:41Z decision=START state=STOPPED action=start dry_run=false reasons=start_ok el5=91.2 u5=38 open=1589 elw=47.7 uw=13 age=170 src=host
+timestamp=2026-12-05T17:08:50Z decision=START state=RUNNING action=none dry_run=false reasons=start_ok el5=92.9 u5=41 open=1275 elw=47.7 uw=13 age=1 src=mngr
+timestamp=2026-12-05T17:14:03Z decision=START state=RUNNING action=none dry_run=false reasons=start_ok el5=94.6 u5=42 open=964 elw=47.8 uw=13 age=0 src=mngr
+timestamp=2026-12-05T17:19:17Z decision=START state=RUNNING action=none dry_run=false reasons=start_ok el5=96.4 u5=43 open=651 elw=47.8 uw=13 age=9 src=mngr
+timestamp=2026-12-05T17:24:30Z decision=START state=RUNNING action=none dry_run=false reasons=start_ok el5=98.1 u5=45 open=338 elw=47.9 uw=14 age=5 src=mngr
+timestamp=2026-12-05T17:29:42Z decision=START state=RUNNING action=none dry_run=false reasons=start_ok el5=99.9 u5=46 open=25 elw=47.9 uw=14 age=10 src=mngr
+timestamp=2026-12-05T17:35:02Z decision=STOP state=RUNNING action=stop dry_run=false reasons=run_time_cap,window_not_near_reset el5=1.6 u5=1 open=17713 elw=48 uw=14 age=1 src=mngr
+timestamp=2026-12-05T21:44:34Z decision=STOP state=STOPPED action=none dry_run=false reasons=window_not_near_reset,stale_data el5=84.8 u5=13 open=2729 elw=50.4 uw=15 age=4372 src=host
+timestamp=2026-12-05T21:49:41Z decision=STOP state=STOPPED action=none dry_run=false reasons=window_not_near_reset,stale_data el5=86.5 u5=13 open=2423 elw=50.5 uw=15 age=4678 src=host
+timestamp=2026-12-05T21:54:47Z decision=STOP state=STOPPED action=none dry_run=false reasons=window_not_near_reset,stale_data el5=88.2 u5=13 open=2116 elw=50.5 uw=15 age=4985 src=host
+timestamp=2026-12-05T21:59:54Z decision=STOP state=STOPPED action=none dry_run=false reasons=window_not_near_reset,stale_data el5=89.9 u5=13 open=1810 elw=50.6 uw=15 age=5291 src=host
+timestamp=2026-12-05T22:05:00Z decision=KEEP state=STOPPED action=none dry_run=false reasons=run_time_cap,stale_data el5=91.6 u5=13 open=1504 elw=50.6 uw=15 age=5597 src=host
+timestamp=2026-12-05T22:10:06Z decision=KEEP state=STOPPED action=none dry_run=false reasons=run_time_cap,stale_data el5=93.3 u5=13 open=1197 elw=50.7 uw=15 age=5904 src=host

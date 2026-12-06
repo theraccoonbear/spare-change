@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Sequence
 from typing import TextIO
 
-from spare_change import client, events, paths, tasks
+from spare_change import client, clock, events, paths, tasks
 from spare_change.config import Config, config_path
 from spare_change.decide import decide, decide_schedule_only
 from spare_change.dispatcher import RunState, plan_action, secret_state
@@ -20,7 +19,7 @@ from spare_change.usage import UsageError, merge, parse_usage, read_host
 def _ts(epoch) -> str:
     if epoch is None:
         return "n/a"
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(epoch)))
+    return clock.iso(float(epoch))
 
 
 def broker_lines(info_fn=None) -> list[str]:
@@ -137,7 +136,7 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     w(f"  probe: {str(bool(run.data.get('probe'))).lower()}\n")
 
     w("\n== decision\n")
-    now = time.time()
+    now = clock.now()
     if only_schedule:
         dec = decide_schedule_only(cfg, now, run.info(state))
     else:

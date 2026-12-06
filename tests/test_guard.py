@@ -10,6 +10,10 @@ from spare_change import guard
 from spare_change.config import parse_config
 from spare_change.guard import Context, check_gh, check_git, evaluate
 
+# Broker, guard and task code stamps events and dates with the entry-point
+# clock (spare_change.clock.now); a fixed time is injected for every test.
+pytestmark = pytest.mark.usefixtures("fixed_clock")
+
 REPOS = [
     {"name": "o/triage-only", "mode": "triage", "max_mode": "triage"},
     {"name": "o/commenty", "mode": "comment"},

@@ -256,13 +256,17 @@ def test_tick_schedule_only_stops_a_running_agent_at_the_run_cap():
     res, _ = tick_null(cfg, runner, "RUNNING")
     assert res.decision == STOP and res.action == "stop"
     assert runner.calls == [("stop", "spare-change")]
-    assert dispatcher.RunState().data["cap_until"] == NOW + 5 * 3600
+    # No reading: the run's window is unknown, so the cooldown lasts one
+    # nominal 5-hour period from the capped run's start.
+    started = NOW - cfg.budget.max_run_minutes * 60 - 5
+    assert dispatcher.RunState().data["cap_until"] == started + 5 * 3600
+    assert dispatcher.RunState().data["cap_run_started_at"] == started
 
 
-def test_status_schedule_only(monkeypatch):
+def test_status_schedule_only(fixed_clock):
     cfg = cfg_utc(active_hours=[hours()])
     out = io.StringIO()
-    monkeypatch.setattr(status.time, "time", lambda: NOW)
+    fixed_clock.t = NOW
     status.render(
         cfg,
         out,

@@ -13,6 +13,10 @@ from spare_change.config import parse_config
 from spare_change.guard import REAL, TRIAGE_MARKER
 from test_tasks import FakeGh, issue, write_report
 
+# Broker, guard and task code stamps events and dates with the entry-point
+# clock (spare_change.clock.now); a fixed time is injected for every test.
+pytestmark = pytest.mark.usefixtures("fixed_clock")
+
 HOLD = {"SPARE_CHANGE_HOLD_WRITES": "1"}
 ONE = {"SPARE_CHANGE_ONE_ISSUE": "o/c#2"}
 

@@ -205,7 +205,8 @@ def test_decision_event_records_source(host_file, events_lines):
     assert ev["data"]["metrics"]["src"] == "host"
 
 
-def test_status_shows_source(host_file):
+def test_status_shows_source(host_file, fixed_clock):
+    fixed_clock.t = NOW
     host_file.write_text(json.dumps(host_doc(age=60)))
     cfg = parse_config({"usage": {"host_usage_file": str(host_file)}})
     out = io.StringIO()
