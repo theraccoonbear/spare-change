@@ -627,3 +627,155 @@ def test_non_api_events_have_write_only(events_lines):
     ev = events_lines()[-1]
     assert ev["type"] == "broker.denied"
     assert ev["data"]["write"] is True and "method" not in ev["data"]
+
+
+# --- fail closed ---------------------------------------------------------------------
+
+
+def test_config_error_fails_closed(events_lines):
+    reg = broker.Registry()
+    cap = reg.register("sc-a")
+    gh = FakeGh()
+
+    def broken():
+        raise broker.ConfigError("config.toml: bad\nline")
+
+    raw = req(cap, ["issue", "comment", "2", "-R", "o/c", "-b", "x"])
+    resp = broker.handle(raw, reg, load=broken, gh_run=gh)
+    assert not resp["ok"] and resp["exit"] == protocol.DENIED_EXIT
+    assert resp["error"] == "denied"
+    assert (
+        "(mode unknown): config unavailable, failing closed (config.toml: bad line)"
+        in (resp["stderr"])
+    )
+    assert gh.calls == []
+    ev = events_lines()[-1]
+    assert ev["type"] == "broker.denied" and ev["data"]["agent"] == "sc-a"
+    assert ev["data"]["reason"].startswith("config unavailable, failing closed")
+
+
+def test_config_error_denies_reads_too():
+    reg = broker.Registry()
+    cap = reg.register("sc-a")
+    gh = FakeGh()
+
+    def broken():
+        raise broker.ConfigError("missing")
+
+    resp = broker.handle(req(cap, ["issue", "list", "-R", "o/c"]), reg, load=broken, gh_run=gh)
+    assert not resp["ok"] and resp["exit"] == protocol.DENIED_EXIT
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv", [["issue", "list", "-R", "o/c"], ["issue", "comment", "2", "-b", "x"]]
+)
+def test_guard_exception_fails_closed(monkeypatch, events_lines, argv):
+    reg = broker.Registry()
+    cap = reg.register("sc-a")
+    gh = FakeGh()
+
+    def boom(tool, args, ctx):
+        raise RuntimeError("detail that is not shown")
+
+    monkeypatch.setattr(guard, "evaluate", boom)
+    resp = handle(req(cap, argv), reg, gh)
+    assert not resp["ok"] and resp["exit"] == protocol.DENIED_EXIT
+    assert "guard error, failing closed: RuntimeError." in resp["stderr"]
+    assert "detail that is not shown" not in resp["stderr"]
+    assert gh.calls == []
+    ev = events_lines()[-1]
+    assert ev["type"] == "broker.denied"
+    assert ev["data"]["reason"] == "guard error, failing closed: RuntimeError"
+
+
+def _gh_req(**fields) -> bytes:
+    r = {"v": 1, "op": "gh", "cap": "x", "argv": ["issue", "list"], "cwd": "/w"}
+    r.update(fields)
+    return json.dumps(r).encode()
+
+
+@pytest.mark.parametrize(
+    "raw,fragment",
+    [
+        (_gh_req(cap=5), "cap must be a string"),
+        (_gh_req(cap=None), "cap must be a string"),
+        (json.dumps({"v": 1, "op": "whoami"}).encode(), "cap must be a string"),
+        (_gh_req(argv=["x"] * (protocol.MAX_ARGS + 1)), "argv is too large"),
+        (_gh_req(argv=["x" * (protocol.MAX_ARGV_BYTES + 1)]), "argv is too large"),
+        (_gh_req(argv=["issue", "li\x00st"]), "argv contains NUL"),
+        (_gh_req(argv=["issue", 5]), "argv must be a list of strings"),
+        (_gh_req(cwd="/" + "x" * 4096), "cwd must be an absolute path"),
+        (_gh_req(cwd=None), "cwd must be an absolute path"),
+        (_gh_req(remotes=[["o", "u"]] * (protocol.MAX_REMOTES + 1)), "remotes"),
+        (_gh_req(remotes={"origin": "u"}), "remotes"),
+        (_gh_req(remotes=[["o", 5]]), "remotes"),
+        (_gh_req(env=["GH_REPO"]), "env may only carry"),
+        (_gh_req(env={"GH_REPO": 5}), "env may only carry"),
+        (_gh_req(files=["a"]), "files must be an object"),
+        (_gh_req(files={str(i): "" for i in range(protocol.MAX_FILES + 1)}), "few entries"),
+        (_gh_req(files={"a": 5}), "files must map paths to strings"),
+        (_gh_req(files={"a": "x" * (protocol.MAX_FILE_BYTES + 1)}), "exceeds"),
+        (
+            _gh_req(files={str(i): "x" * protocol.MAX_FILE_BYTES for i in range(3)}),
+            f"files exceed {protocol.MAX_FILES_BYTES} bytes",
+        ),
+    ],
+)
+def test_validation_rejects(raw, fragment, events_lines):
+    gh = FakeGh()
+    resp = broker.handle(raw, broker.Registry(), load=lambda: CFG, gh_run=gh)
+    assert not resp["ok"] and resp["exit"] == 2
+    assert resp["error"].startswith("malformed request: ") and fragment in resp["error"]
+    assert gh.calls == []
+    assert events_lines()[-1]["type"] == "broker.denied"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ["x"] * protocol.MAX_ARGS},
+        {"argv": ["x" * protocol.MAX_ARGV_BYTES]},
+        {"cwd": "/" + "x" * 4095},
+        {"remotes": [["o", "u"]] * protocol.MAX_REMOTES},
+        {"files": {str(i): "" for i in range(protocol.MAX_FILES)}},
+        {"files": {"a": "x" * protocol.MAX_FILE_BYTES, "b": "x" * protocol.MAX_FILE_BYTES}},
+    ],
+)
+def test_validation_limits_are_inclusive(fields):
+    """At exactly each limit the request is valid (it fails later on the cap)."""
+    resp = broker.handle(_gh_req(**fields), broker.Registry(), load=lambda: CFG, gh_run=FakeGh())
+    assert resp["error"] == "unknown capability"
+
+
+def test_literal_token_value_redacted(tmp_path, monkeypatch, events_lines):
+    """The token from the secret file is redacted even when no pattern matches it."""
+    token = "plainTOK"  # 8 characters, no ghp_ prefix: only the literal match catches it
+    secret = tmp_path / "gh-token"
+    secret.write_text(token + "\n")
+    monkeypatch.setenv("GH_TOKEN_FILE", str(secret))
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    reg = broker.Registry()
+    cap = reg.register("sc-a")
+
+    def gh(argv, extra=None, cwd=None):
+        return subprocess.CompletedProcess(argv, 1, f"out {token} end\n", f"err {token}\n")
+
+    resp = handle(req(cap, ["issue", "list", "-R", "o/c"]), reg, gh)
+    assert resp["stdout"] == "out [REDACTED] end\n"
+    assert resp["stderr"] == "err [REDACTED]\n"
+    # A denial reason that names the token is redacted in the response and the log.
+    resp = handle(req(cap, ["issue", "comment", f"x{token}", "-R", "o/c", "-b", "y"]), reg, gh)
+    assert not resp["ok"]
+    assert token not in json.dumps(events_lines()[-1])
+    assert token not in resp["stderr"].split("):", 1)[1]
+
+
+def test_short_token_value_not_used_for_redaction(tmp_path, monkeypatch):
+    """A value under 8 characters would redact ordinary words; it is ignored."""
+    secret = tmp_path / "gh-token"
+    secret.write_text("issue7\n")
+    monkeypatch.setenv("GH_TOKEN_FILE", str(secret))
+    assert broker._redact("issue7 list") == "issue7 list"
+    secret.write_text("issue78x\n")
+    assert broker._redact("issue78x list") == "[REDACTED] list"
