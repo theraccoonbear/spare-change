@@ -209,7 +209,7 @@ def test_status_shows_source(host_file):
     host_file.write_text(json.dumps(host_doc(age=60)))
     cfg = parse_config({"usage": {"host_usage_file": str(host_file)}})
     out = io.StringIO()
-    status.render(cfg, out, usage_text=mngr_text(age=600), agent_state="STOPPED")
+    status.render(cfg, out, usage_text=mngr_text(age=600), agent_state="STOPPED", now=NOW)
     s = out.getvalue()
     assert "source: host" in s
     assert "src=host" in s

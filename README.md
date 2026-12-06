@@ -198,7 +198,7 @@ Extensions:
 | `outside_active_hours` | now is outside `active_hours`: STOP |
 | `window_used_cap` | u5 >= `stop_at_window_used`: STOP, even mid-window |
 | `weekly_ceiling` | uw > `weekly_ceiling`: STOP; uw >= it: no START |
-| `run_time_cap` | the current run is longer than `max_run_minutes`: STOP, and no START until that 5-hour window resets |
+| `run_time_cap` | the current run is longer than `max_run_minutes`: STOP, and no START until the 5-hour window the run started in resets (no wait if that window has already reset) |
 | `reset_imminent` | the agent is running and the 5-hour window resets within `interval_seconds` + `reset_margin_seconds`: STOP, so it never runs into (and opens) the next window |
 | `reset_too_close` | the 5-hour window resets in less than `min_run_seconds`: no START |
 | `open_window_hours` | inside `open_window_hours`: START on an unknown window, or the near-reset gate waived (see "Open window hours") |
@@ -277,7 +277,7 @@ Outside these hours every rule above is unchanged. Inside them:
 With `max_run_minutes = 30` a night looks like this: the first tick after
 22:00 finds the window unknown and starts the agent, which opens a window
 (say 22:05 to 03:05) and works in it for 30 minutes (`run_time_cap`, then no
-START until that window resets). After 03:05 the window is unknown again and
+START until the window that run started in resets). After 03:05 the window is unknown again and
 the agent starts and opens a window ending around 08:05; that window reaches
 past 07:00, so rule 3 stops the agent at the next tick, and the normal
 near-reset START uses its last half hour. Outside these hours an unknown
@@ -357,7 +357,8 @@ quota; it is reachable by passing sources to `dispatcher.tick`.
   `active_hours`; with neither set the agent never starts (`no_schedule`).
 - STOP when `pause_until` is in effect, outside `active_hours`, outside
   `open_window_hours` (when set), or after `max_run_minutes`
-  (`run_time_cap`). After a run-time stop the agent stays down for 5 hours.
+  (`run_time_cap`). After a run-time stop the agent stays down until 5 hours
+  after that run started.
 - All usage rules (windows, weekly pace, overage, stale data) are skipped.
   Decision reasons carry `schedule_only` and the log line shows `src=none`.
 
@@ -770,6 +771,10 @@ For readers who know pip but not uv:
   there. To change dependencies, edit `pyproject.toml` and regenerate
   `uv.lock` with `uv lock` inside a container.
 - ruff is both the linter (`ruff check`) and the formatter (`ruff format`).
+- Code takes the time as a parameter (`now`, `clock`, `ts`); only entry
+  points read `spare_change.clock.now()`. In tests the real clock raises
+  (`tests/conftest.py`): pass the time in, or use the `fixed_clock` fixture
+  for an entry point. `@pytest.mark.real_clock` opts a test out.
 
 ## Layout
 

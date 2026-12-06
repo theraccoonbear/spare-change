@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import events, ghexec, guard, paths, protocol, tasks, tokens
+from spare_change import clock, events, ghexec, guard, paths, protocol, tasks, tokens
 from spare_change.config import Config, ConfigError, load_config
 from spare_change.protocol import ProtocolError
 
@@ -460,7 +460,7 @@ def check_expiry(gh_run: GhRun | None = None, now: datetime | None = None) -> di
     """Read the token's expiry from GitHub's response header, store it, and
     emit token.expiring once per UTC day when fewer than 14 days remain."""
     gh_run = gh_run or _gh_run
-    now = now or datetime.now(UTC)
+    now = now or datetime.fromtimestamp(clock.now(), UTC)
     proc = gh_run([guard.REAL["gh"], "api", "-i", "user"], None, None)
     state = paths.read_json(_expiry_path(), {})
     state["checked_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -504,7 +504,9 @@ def _days(state: dict, now: datetime) -> dict:
 
 
 def expiry_info(now: datetime | None = None) -> dict:
-    return _days(paths.read_json(_expiry_path(), {}), now or datetime.now(UTC))
+    return _days(
+        paths.read_json(_expiry_path(), {}), now or datetime.fromtimestamp(clock.now(), UTC)
+    )
 
 
 # --- server ------------------------------------------------------------------------

@@ -1,0 +1,38 @@
+# The live config.toml of 2026-12-05/06 without its [[repos]] entries.
+# dispatcher.dry_run is overridden by DRY_RUN=false in the live .env.
+
+[dispatcher]
+agent_name = "spare-change"
+interval_seconds = 300
+dry_run = true
+
+[schedule]
+timezone = "America/Chicago"
+active_hours = []
+open_window_hours = ["22:00-07:00"]
+pause_until = ""
+
+[budget]
+start_after_window_elapsed = 90
+start_below_window_used = 80
+stop_at_window_used = 95
+weekly_pace_margin = 0.3
+weekly_ceiling = 70
+max_run_minutes = 30
+max_data_age_minutes = 30
+probe_minutes = 10
+reset_margin_seconds = 60
+min_run_seconds = 300
+
+[usage]
+host_usage_file = "/var/lib/spare-change/host-usage/latest.json"
+
+[autonomy]
+mode = "comment"
+max_open_draft_prs = 3
+max_new_prs_per_day = 2
+
+[method]
+model = "sonnet"
+require_repro = true
+one_issue_at_a_time = true

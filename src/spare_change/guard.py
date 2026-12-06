@@ -41,10 +41,9 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import events, ghexec, paths
+from spare_change import clock, events, ghexec, paths
 from spare_change.config import Config, ConfigError, load_config, mode_at_least
 
 REAL = {"gh": "/usr/bin/gh", "git": "/usr/bin/git"}
@@ -99,7 +98,7 @@ class Context:
     cwd: Path = field(default_factory=Path.cwd)
     workspace: Path = field(default_factory=paths.workspace_dir)
     runner: Runner = default_runner
-    today: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y-%m-%d"))
+    today: str = field(default_factory=lambda: clock.day(clock.now()))
     env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
     # False: skip checks that call GitHub (dry evaluation without a token).
     network: bool = True

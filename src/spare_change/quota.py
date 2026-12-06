@@ -64,8 +64,9 @@ class HostStatuslineQuota:
     name = "host"
     provides_quota = True
 
-    def __init__(self, path: str | Path | None):
+    def __init__(self, path: str | Path | None, now: float | None = None):
         self.path = path
+        self.now = now  # the time stamped on an error event (None: the clock)
 
     def read(self) -> Reading | None:
         path = self.path
@@ -84,7 +85,9 @@ class HostStatuslineQuota:
         if sig != reported:
             paths.write_json(state_path, {"bad": sig})
             msg = events.redact(err.replace("\n", " "))
-            events.emit("error", {"where": "host_usage", "message": msg}, source="dispatcher")
+            events.emit(
+                "error", {"where": "host_usage", "message": msg}, source="dispatcher", ts=self.now
+            )
         return None
 
 
@@ -112,9 +115,12 @@ def schedule_only(sources: Sequence[QuotaSource]) -> bool:
     return not any(s.provides_quota for s in sources)
 
 
-def default_sources(cfg, mngr: Mngr, usage_text: str | None = None) -> list[QuotaSource]:
-    """The sources of the configured harness (claude-code: mngr, then host)."""
+def default_sources(
+    cfg, mngr: Mngr, usage_text: str | None = None, now: float | None = None
+) -> list[QuotaSource]:
+    """The sources of the configured harness (claude-code: mngr, then host).
+    `now` is the dispatcher tick's time, for events the sources emit."""
     return [
         ClaudeMngrQuota(mngr, cfg.budget.max_data_age_minutes * 60, usage_text),
-        HostStatuslineQuota(cfg.usage.host_usage_file),
+        HostStatuslineQuota(cfg.usage.host_usage_file, now),
     ]

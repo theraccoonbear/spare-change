@@ -12,6 +12,7 @@ from spare_change import (
     agent,
     broker,
     client,
+    clock,
     dispatcher,
     events,
     ghexec,
@@ -39,15 +40,32 @@ def _read_usage_arg(value: str | None) -> str | None:
     return Path(value).read_text(encoding="utf-8")
 
 
+def _snapshot_clock(usage_text: str | None):
+    """The tick's clock: a --usage-file snapshot with a numeric "now" is
+    evaluated at that time (a replay); otherwise the real clock."""
+    if usage_text is not None:
+        try:
+            snap = json.loads(usage_text).get("now")
+        except (ValueError, AttributeError):
+            snap = None
+        if isinstance(snap, int | float) and not isinstance(snap, bool):
+            return lambda: float(snap)
+    return clock.now
+
+
 def cmd_dispatch(args) -> int:
     if not args.once:
-        return dispatcher.run_loop()
+        return dispatcher.run_loop(clock.now)
     try:
         usage_text = _read_usage_arg(args.usage_file)
     except OSError as exc:
-        dispatcher._error(f"cannot read usage file {args.usage_file}: {exc.strerror}", sys.stdout)
+        dispatcher._error(
+            f"cannot read usage file {args.usage_file}: {exc.strerror}", sys.stdout, clock.now()
+        )
         return 1
-    result = dispatcher.tick(usage_text=usage_text, agent_state=args.agent_state)
+    result = dispatcher.tick(
+        usage_text=usage_text, agent_state=args.agent_state, clock=_snapshot_clock(usage_text)
+    )
     return 0 if result.ok else 1
 
 

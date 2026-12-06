@@ -15,7 +15,8 @@ Extensions, each with a reason code:
     paused                schedule.pause_until is in the future: STOP
     outside_active_hours  now is outside schedule.active_hours: STOP
     run_time_cap          the current run is older than max_run_minutes: STOP;
-                          after such a stop no START until that 5h window resets
+                          after such a stop no START until the 5h window the
+                          run started in resets (run_cap_until)
     window_used_cap       5h used >= stop_at_window_used: STOP, even mid-window
     weekly_ceiling        weekly used > weekly_ceiling: STOP;
                           weekly used >= weekly_ceiling: no START
@@ -113,6 +114,8 @@ class RunInfo:
     started_at: float | None = None
     probe: bool = False
     cap_until: float | None = None
+    # Start of the run that set cap_until (None for a cap without a record).
+    cap_run_started_at: float | None = None
 
 
 @dataclass
@@ -176,6 +179,56 @@ def open_window_end(cfg: Config, now: float) -> float | None:
     return best
 
 
+# A run that starts on an unknown window opens a new one with its first
+# request, shortly after the start. A window that opened within this many
+# seconds of a run's start counts as that run's own window.
+WINDOW_OPEN_SLACK_SECONDS = 120
+
+
+def run_cap_until(started_at: float, window_seconds: float, resets: list[float | None]) -> float:
+    """When the cooldown after a run_time_cap stop ends: the reset of the 5h
+    window the capped run started in. A run that ran into the next window is
+    not charged to that one; when its own window has already reset there is
+    no cooldown at all.
+
+    `resets` are 5h resets_at values from readings (at the run's start, at
+    the stop, later). Each one that is after started_at bounds the cap:
+
+        R - window_seconds <= started_at + WINDOW_OPEN_SLACK_SECONDS
+                the run started in the window ending at R (or opened it with
+                its first request, a little after the start): the cap is R
+        R - window_seconds >  started_at + WINDOW_OPEN_SLACK_SECONDS
+                that window opened after the start, so the run's own window
+                had reset by then: the cap is at most R - window_seconds
+
+    With no such reading the run's window is unknown. Starting on an unknown
+    window opens a new one when the run makes its first request, so the cap
+    is started_at + window_seconds; a window opened earlier resets no later
+    than that (and a window the run opened itself resets at most
+    WINDOW_OPEN_SLACK_SECONDS after it). The result is never later than
+    started_at + window_seconds, nor than R or R - window_seconds above.
+    """
+    cap = started_at + window_seconds
+    for reset in resets:
+        if reset is None or reset <= started_at:
+            continue
+        opened = reset - window_seconds
+        bound = reset if opened <= started_at + WINDOW_OPEN_SLACK_SECONDS else opened
+        cap = min(cap, bound)
+    return cap
+
+
+def effective_cap(run: RunInfo, reading: Reading | None) -> float | None:
+    """run.cap_until, tightened by the current reading (run_cap_until): a
+    reading of the window the capped run started in, or of a later one, shows
+    when the run's window resets."""
+    cap = run.cap_until
+    if cap is None or run.cap_run_started_at is None or reading is None:
+        return cap
+    five = reading.five_hour
+    return min(cap, run_cap_until(run.cap_run_started_at, five.window_seconds, [five.resets_at]))
+
+
 def is_paused(cfg: Config, now: float) -> bool:
     until = cfg.schedule.pause_until_ts()
     return until is not None and now < until
@@ -196,8 +249,8 @@ def decide_schedule_only(cfg: Config, now: float, run: RunInfo | None = None) ->
     when that is set, else inside schedule.active_hours; with neither set
     nothing is known to allow a run, so it never starts (KEEP, no_schedule).
     active_hours, pause_until and max_run_minutes stop a run as usual, and
-    after a run_time_cap stop the agent stays down for one nominal 5-hour
-    period (RunInfo.cap_until).
+    after a run_time_cap stop the agent stays down until one nominal 5-hour
+    period after the capped run started (RunInfo.cap_until).
     """
     run = run or RunInfo()
     b = cfg.budget
@@ -219,7 +272,8 @@ def decide_schedule_only(cfg: Config, now: float, run: RunInfo | None = None) ->
         return Decision(STOP, [*stops, "schedule_only"], metrics)
     if not (s.open_window_hours or s.active_hours):
         return Decision(KEEP, ["no_schedule", "schedule_only"], metrics)
-    if run.cap_until is not None and now < run.cap_until:
+    cap = effective_cap(run, None)
+    if cap is not None and now < cap:
         return Decision(KEEP, ["run_time_cap", "schedule_only"], metrics)
     return Decision(START, ["schedule_only"], metrics)
 
@@ -331,7 +385,8 @@ def decide(reading: Reading | None, cfg: Config, now: float | None, run: RunInfo
         blocks.append("weekly_pace_margin")
     if uw >= b.weekly_ceiling:
         blocks.append("weekly_ceiling")
-    if run.cap_until is not None and now is not None and now < run.cap_until:
+    cap = effective_cap(run, reading)
+    if cap is not None and now is not None and now < cap:
         blocks.append("run_time_cap")
     if blocks:
         return Decision(KEEP, blocks + open_tag + reasons, metrics)

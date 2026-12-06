@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,13 +27,8 @@ TASK = {
 
 
 @pytest.fixture(autouse=True)
-def _date(monkeypatch):
-    class Fixed(tasks.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 12, 5, tzinfo=tz)
-
-    monkeypatch.setattr(tasks, "datetime", Fixed)
+def _date(fixed_clock):
+    fixed_clock.t = datetime(2026, 12, 5, tzinfo=UTC).timestamp()
 
 
 def test_report_template_identical():
@@ -53,6 +49,11 @@ def test_report_template_defaults_identical():
 def test_comment_template_identical():
     want = old.COMMENT_TEMPLATE.format(marker=TRIAGE_MARKER, date="2026-12-05")
     assert tasks.render_comment_template() == want
+
+
+def test_templates_take_the_date():
+    assert "2027-01-02" in tasks.render_template(TASK, today="2027-01-02")
+    assert "2027-01-02" in tasks.render_comment_template(today="2027-01-02")
 
 
 def test_initial_message_identical():

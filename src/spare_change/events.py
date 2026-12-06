@@ -11,10 +11,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import paths
+from spare_change import clock, paths
 
 MAX_BYTES = 5 * 1024 * 1024
 KEEP = 3
@@ -72,8 +71,9 @@ def redact(text: str) -> str:
     return text
 
 
-def now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def now_iso(ts: float | None = None) -> str:
+    """ISO-8601 UTC time of `ts` (epoch seconds), or of the real clock."""
+    return clock.iso(clock.now() if ts is None else ts)
 
 
 def valid_type(event_type: str) -> bool:
@@ -88,11 +88,14 @@ def _rotate(path: Path) -> None:
     os.replace(path, path.with_name(f"{path.name}.1"))
 
 
-def emit(event_type: str, data: dict | None = None, source: str = "cli") -> dict:
-    """Append one event. Never raises on I/O problems; returns the event."""
+def emit(
+    event_type: str, data: dict | None = None, source: str = "cli", ts: float | None = None
+) -> dict:
+    """Append one event stamped `ts` (epoch seconds; the real clock when
+    None). Never raises on I/O problems; returns the event."""
     if not valid_type(event_type):
         raise ValueError(f"invalid event type '{event_type}'")
-    event = {"ts": now_iso(), "type": event_type, "source": source, "data": data or {}}
+    event = {"ts": now_iso(ts), "type": event_type, "source": source, "data": data or {}}
     line = redact(json.dumps(event, sort_keys=True, default=str))
     path = paths.events_file()
     try:

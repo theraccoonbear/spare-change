@@ -37,10 +37,9 @@ import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
-from spare_change import events, ghexec, paths, templates
+from spare_change import clock, events, ghexec, paths, templates
 from spare_change.config import Config, RepoConfig, mode_at_least
 from spare_change.guard import REAL, TRIAGE_MARKER, hold_writes
 
@@ -495,7 +494,9 @@ def list_reports() -> list[Path]:
     return sorted(reports, key=lambda p: (p.parent.name, int(p.stem) if p.stem.isdigit() else 0))
 
 
-def render_template(task: dict) -> str:
+def render_template(task: dict, today: str | None = None) -> str:
+    """The triage report skeleton for `task`, dated `today` (YYYY-MM-DD;
+    None: the clock's UTC date)."""
     return templates.render(
         "triage-report.md",
         repo=task.get("repo", "OWNER/REPO"),
@@ -503,11 +504,11 @@ def render_template(task: dict) -> str:
         title=task.get("title", "TITLE"),
         url=task.get("url", "URL"),
         updated_at=task.get("updated_at", ""),
-        date=datetime.now(UTC).strftime("%Y-%m-%d"),
+        date=today or clock.day(clock.now()),
     )
 
 
-def render_comment_template() -> str:
-    return templates.render(
-        "triage-comment.md", marker=TRIAGE_MARKER, date=datetime.now(UTC).strftime("%Y-%m-%d")
-    )
+def render_comment_template(today: str | None = None) -> str:
+    """The triage comment skeleton, dated `today` (None: the clock's date)."""
+    date = today or clock.day(clock.now())
+    return templates.render("triage-comment.md", marker=TRIAGE_MARKER, date=date)
