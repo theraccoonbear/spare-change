@@ -1,0 +1,24 @@
+# systemd user unit template for starting Spare Change at boot.
+# scripts/autostart.sh renders it (substituting the repo and podman paths) into
+# ~/.config/systemd/user/spare-change.service. compose.yaml stays the single
+# definition of the services; this unit only runs `podman compose up -d`.
+[Unit]
+Description=Spare Change containers (broker, then dispatcher)
+Documentation=file://@REPO@/README.md
+ConditionPathExists=@REPO@/compose.yaml
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=@REPO@
+TimeoutStartSec=300
+# The bind-mounted host dirs must exist (same as `make host-dir`).
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/spare-change/host-usage
+ExecStartPre=/usr/bin/mkdir -p -m 0755 %h/.local/state/spare-change/dispatcher
+# Ordered: the broker container starts before the dispatcher container.
+ExecStart=@PODMAN@ compose up -d broker
+ExecStart=@PODMAN@ compose up -d spare-change
+ExecStop=@PODMAN@ compose stop
+
+[Install]
+WantedBy=default.target
