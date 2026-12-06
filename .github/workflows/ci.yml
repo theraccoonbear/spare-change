@@ -22,6 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/ci-dev.sh lint
+      - run: scripts/test-makefile-env.sh
 
   test:
     name: test
