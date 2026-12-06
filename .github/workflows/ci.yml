@@ -23,6 +23,7 @@ jobs:
           persist-credentials: false
       - run: scripts/ci-dev.sh lint
       - run: scripts/test-makefile-env.sh
+      - run: timeout 300 scripts/test-setup.sh </dev/null
 
   test:
     name: test
@@ -54,3 +55,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: scripts/ci-gitleaks.sh
+
+  macos:
+    name: macos
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /bin/bash scripts/ci-macos.sh </dev/null

@@ -14,7 +14,8 @@ BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
 SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
 	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh \
 	scripts/gitleaks.sh scripts/pre-commit.sh scripts/fetch-claude.sh \
-	scripts/test-makefile-env.sh
+	scripts/test-makefile-env.sh setup.sh scripts/setup-lib.sh scripts/doctor.sh \
+	scripts/test-setup.sh scripts/ci-macos.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR ?= $(HOME)/.local/state/spare-change/host-usage
 # Written by the dispatcher (dispatcher-status.json), read by the recorder.
@@ -25,7 +26,7 @@ CONFIG ?= config.toml
 .PHONY: help setup host-dir fetch-claude build up down restart logs status tick config check-config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post retriage \
 	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
-	hooks leaks
+	hooks leaks doctor
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -45,9 +46,11 @@ hooks: ## Install the pre-commit hook (gitleaks on staged changes; refuses to ov
 leaks: ## Scan the full git history for secrets with gitleaks (no network)
 	CONTAINER="$(CONTAINER)" scripts/gitleaks.sh history
 
-setup: host-dir ## Create .env from .env.example if absent, then build the image
-	@test -f .env || cp .env.example .env
-	$(MAKE) build
+setup: ## Guided first-run setup (./setup.sh); non-interactive: make setup SETUP_ARGS=--yes
+	./setup.sh $(SETUP_ARGS)
+
+doctor: ## Health check: tools, secrets, token expiry, config, image, containers (read-only)
+	./setup.sh doctor
 
 # DISPATCHER_DIR is created mode 0755. compose mounts it with :U, so podman
 # chowns it to the container user's (subordinate) uid at each start; 0755

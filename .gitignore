@@ -9,3 +9,5 @@ assets/*-raw.*
 # never commit a copy.
 /claude
 *.part
+# Backups ./setup.sh makes before it replaces config.toml.
+config.toml.bak-*
