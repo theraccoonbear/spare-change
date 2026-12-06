@@ -842,6 +842,56 @@ container and is not reachable through the broker socket.
 - Whether the agent's own shells pick up the guard PATH depends on how Claude
   Code starts its shell; this is configured three ways but not verified live.
 
+## CI
+
+`.github/workflows/ci.yml` runs on every pull request and every push to
+`main`, as four jobs. Each calls a script in `scripts/` so the same steps can
+be read and run outside Actions:
+
+| Job | What it does |
+| --- | --- |
+| `lint` | `scripts/ci-dev.sh lint`: builds the Containerfile `dev` stage with docker, then `ruff check` and `ruff format --check` with no network. |
+| `test` | `scripts/ci-dev.sh test`: the same image, `pytest` with no network. |
+| `shellcheck` | `scripts/ci-shellcheck.sh`: shellcheck on the shell scripts. |
+| `gitleaks` | `scripts/ci-gitleaks.sh`: `scripts/gitleaks.sh history` with docker, using the image pinned by digest, over the full history. |
+
+The workflow needs no secrets and has read-only `contents` permission. Actions
+are pinned to commit SHAs; update the SHA and the version comment together.
+
+A workflow cannot block merges by itself. The repository owner makes the checks
+required with a ruleset on `main` (a repository setting, not part of this
+repo). Run once as an admin of the repository:
+
+```sh
+gh api --method POST repos/theraccoonbear/spare-change/rulesets --input - <<'JSON'
+{
+  "name": "main requires CI",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+  "rules": [
+    {"type": "pull_request", "parameters": {
+      "required_approving_review_count": 0,
+      "dismiss_stale_reviews_on_push": false,
+      "require_code_owner_review": false,
+      "require_last_push_approval": false,
+      "required_review_thread_resolution": false}},
+    {"type": "required_status_checks", "parameters": {
+      "strict_required_status_checks_policy": false,
+      "required_status_checks": [
+        {"context": "lint"},
+        {"context": "test"},
+        {"context": "shellcheck"},
+        {"context": "gitleaks"}]}},
+    {"type": "non_fast_forward"}
+  ]
+}
+JSON
+```
+
+Run the workflow on a pull request first so the check names exist. Docker
+builds of the runtime image are tracked in issue #9.
+
 ## Python tooling in this repo
 
 For readers who know pip but not uv:
