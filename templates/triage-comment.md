@@ -1,14 +1,20 @@
 {marker}
-🤖 **Automated triage** by the repo owner's Spare Change agent. The owner reviews it; it may be wrong.
+🤖 Groomed by Spare Change (automated; may be wrong).
 
-- **Type:** bug, feature, chore or question
-- **Area:** files or features involved
-- **Reproducibility:** one line
-- **Size / risk:** S, M or L / low, medium or high
-- **Suggested labels:** labels from this repo's scheme
+**Problem:** one or two sentences: what is wrong or wanted.
 
-**Summary:** one or two sentences in your own words.
+**Acceptance criteria:**
+- [ ] A testable outcome.
 
-**Questions:** numbered, only if something is unclear. Omit this line otherwise.
+**Plan:**
+1. `path/to/file`: the change. Each step fits one PR, or propose a split into sub-issues.
 
-<sub>Triaged {date}. Re-triage updates this comment.</sub>
+**Decisions:**
+1. **The choice**: a short reason from the evidence.
+
+**Size / risk / deps / ready:** S, M or L / low, medium or high / blocking or related issues, or none / ready for agent: yes or no, and on what condition
+
+**Open questions:** omit this section when there are none.
+1. At most two owner-preference questions. Recommended: the answer work proceeds on.
+
+<sub>Groomed {date} · [process]({process_url})</sub>

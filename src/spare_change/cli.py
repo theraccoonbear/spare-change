@@ -186,6 +186,44 @@ def cmd_task(args) -> int:
     if args.task_cmd == "comment-template":
         print(tasks.render_comment_template(), end="")
         return 0
+    if args.task_cmd == "check-comment":
+        if args.path:
+            path = Path(args.path).expanduser()
+        else:
+            _, data = tasks.Store.load()
+            cur = data.get("current") or {}
+            if not cur:
+                print("spare-change task check-comment: no current task; give --path",
+                      file=sys.stderr)  # fmt: skip
+                return 2
+            path = tasks.comment_path(cur["repo"], int(cur["number"]))
+        problems, warnings = tasks.check_comment(path)
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        for problem in problems:
+            print(f"spare-change task check-comment: {problem}", file=sys.stderr)
+        if problems:
+            return 1
+        print(f"comment draft {path} passes the checks")
+        return 0
+    if args.task_cmd == "retriage":
+        if not ghexec.is_broker():
+            print(
+                "spare-change task retriage: this is an owner command and runs in the broker"
+                " container: make retriage REPO=OWNER/REPO [ISSUES='N M']",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            res = tasks.retriage(cfg, args.repo, args.issue)
+        except tasks.TaskError as exc:
+            print(f"spare-change task retriage: {exc}", file=sys.stderr)
+            return 2
+        queued = ", ".join(f"#{n}" for n in res["queued"]) or "none"
+        print(f"{res['repo']}: queued for re-triage: {queued}")
+        for n, why in res["skipped"].items():
+            print(f"{res['repo']}#{n}: skipped ({why})")
+        return 0
     if args.task_cmd == "reports":
         reports = tasks.list_reports()
         if not reports:
@@ -347,7 +385,16 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--repo", required=True)
     tp.add_argument("--issue", required=True, type=int)
     tsub.add_parser("template", help="print the report template for the current task")
-    tsub.add_parser("comment-template", help="print the GitHub triage comment template")
+    tsub.add_parser("comment-template", help="print the GitHub grooming comment template")
+    tc = tsub.add_parser(
+        "check-comment", help="check a comment draft's sections and open questions"
+    )
+    tc.add_argument("--path", help="default: the current task's comment_path")
+    tr = tsub.add_parser(
+        "retriage", help="owner: queue triaged issues again (all in REPO, or each --issue)"
+    )
+    tr.add_argument("--repo", required=True)
+    tr.add_argument("--issue", type=int, action="append", help="repeatable; default: all")
     tsub.add_parser("reports", help="list triage reports")
     tsub.add_parser("progress", help="per-repo triage progress as JSON lines")
     t.set_defaults(func=cmd_task)

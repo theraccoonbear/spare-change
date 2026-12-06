@@ -21,7 +21,7 @@ CONFIG ?= config.toml
 
 .DEFAULT_GOAL := help
 .PHONY: help setup host-dir fetch-claude build up down restart logs status tick config check-config shell \
-	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post \
+	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post retriage \
 	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
 	hooks leaks
 
@@ -130,6 +130,10 @@ broker-list: ## List the identities registered with the broker (no capabilities)
 post: ## Owner: post a held draft: make post REPO=owner/repo ISSUE=N (runs in the broker)
 	@test -n "$(REPO)" && test -n "$(ISSUE)" || { echo "usage: make post REPO=owner/repo ISSUE=N"; exit 2; }
 	$(BROKER_EXEC) spare-change task post --repo "$(REPO)" --issue "$(ISSUE)"
+
+retriage: ## Owner: queue triaged issues again: make retriage REPO=owner/repo [ISSUES="8 9"] (broker)
+	@test -n "$(REPO)" || { echo "usage: make retriage REPO=owner/repo [ISSUES=\"N M\"]"; exit 2; }
+	$(BROKER_EXEC) spare-change task retriage --repo "$(REPO)" $(foreach n,$(ISSUES),--issue $(n))
 
 seed: ## Send one short prompt so mngr usage has data
 	$(EXEC) spare-change agent seed

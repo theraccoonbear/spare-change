@@ -29,6 +29,7 @@ KNOWN_TYPES = (
     "task.picked",
     "task.done",
     "task.posted",
+    "task.retriage",
     "issue.commented",
     "issue.labeled",
     "issue.closed",

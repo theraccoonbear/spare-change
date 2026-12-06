@@ -6,7 +6,7 @@ command is the owner's action: it refuses to run in hold mode, and every gh
 call goes through the guard's normal comment-mode rules. It:
 
 1. makes sure the comment carries the bot tag (BOT_TAG) as its first visible
-   line: drafts rendered with the old header get the new one in its place,
+   line: drafts rendered with an old header get the new one in its place,
    drafts with neither get it prepended (the draft file is not changed; the
    tagged copy is posted from a private temp file);
 2. updates the earlier triage comment (marker, written by the token user) or
@@ -39,15 +39,16 @@ from spare_change.guard import REAL, TRIAGE_MARKER_PREFIX, Context
 
 LABEL_LIMIT = 500
 
-# First visible line of every posted triage comment (templates/triage-comment.md).
-BOT_TAG = (
+# First visible line of every posted grooming comment (templates/triage-comment.md).
+BOT_TAG = "\N{ROBOT FACE} Groomed by Spare Change (automated; may be wrong)."
+# Headers earlier drafts were rendered with, replaced at post time: the
+# "Automated triage" tag with the robot face, and before it the same text
+# without it (two lines in the file).
+OLD_BOT_TAGS = (
     "\N{ROBOT FACE} **Automated triage** by the repo owner's Spare Change agent."
-    " The owner reviews it; it may be wrong."
-)
-# The header drafts were rendered with before BOT_TAG (two lines in the file).
-OLD_BOT_TAG = (
+    " The owner reviews it; it may be wrong.",
     "**Automated triage** by the repo owner's Spare Change agent."
-    " The owner reviews it; it may be wrong."
+    " The owner reviews it; it may be wrong.",
 )
 # The attribution label, when `task post` has to create it.
 ATTRIBUTION_COLOR = "ededed"
@@ -81,7 +82,7 @@ def ensure_bot_tag(body: str) -> tuple[str, str]:
     """(body, what was done): BOT_TAG as the first visible line.
 
     Visible means after any leading blank lines and one-line HTML comments
-    (the hidden marker). "kept": it is there already; "replaced": the old
+    (the hidden marker). "kept": it is there already; "replaced": an old
     header (however its lines were wrapped) was swapped for it; "added": it
     was put in front of the first visible line.
     """
@@ -97,7 +98,7 @@ def ensure_bot_tag(body: str) -> tuple[str, str]:
         text = _words(para)
         if text == BOT_TAG:
             return body, "kept"
-        if text == OLD_BOT_TAG:
+        if text in OLD_BOT_TAGS:
             return "".join([*lines[:i], BOT_TAG + "\n", *lines[j + 1 :]]), "replaced"
     head = "".join(lines[:i])
     if head and not head.endswith("\n"):

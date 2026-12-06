@@ -5,11 +5,13 @@ and prints it as JSON. `task done` records completion. State lives in
 ~/.spare-change/tasks.json:
 
     {"current": {"repo", "number", "updated_at", "picked_at"} | null,
-     "issues": {"owner/repo#N": {"status": "done" | "held", "updated_at",
+     "issues": {"owner/repo#N": {"status": "done" | "held" | "pending",
+                                 "updated_at",
                                  "report", "done_at", "title", "commented",
                                  "comment_url", "comment_action", "labels",
                                  "suggested_labels", "comment_path",
-                                 "closed_as", "updated_at_after"}}}
+                                 "closed_as", "updated_at_after",
+                                 "history": [earlier records]}}}
 
 An issue is skipped when it was triaged and its updatedAt is unchanged since
 it was picked. In comment mode the agent's own comment, labels or close change
@@ -21,6 +23,18 @@ Hold mode (env SPARE_CHANGE_HOLD_WRITES=1): the guard denies GitHub writes,
 records status "held" with the comment draft and the suggested labels. The
 owner posts the draft later with `spare-change task post` (see post.py).
 A held issue is skipped like a done one.
+
+Re-triage (`task retriage`, the owner's command): a done or held issue gets
+status "pending", so `task next` picks it again. The earlier record is kept
+in the issue's "history" list, and its report and comment draft move to
+triage/<slug>/history/. The posted comment, if any, stays on GitHub; the
+next post (agent in comment mode, or `task post`) edits it in place.
+
+Every comment draft is checked by comment_problems() at `task done` (and by
+`task check-comment`): required sections, a testable checklist, a numbered
+plan, and at most MAX_OPEN_QUESTIONS open questions (the section is optional),
+each with a recommended answer. comment_warnings() flags a comment over
+MAX_COMMENT_WORDS words.
 
 One-issue mode (env SPARE_CHANGE_ONE_ISSUE=owner/repo#N): `task next` returns
 only that issue, and nothing once it is done or held.
@@ -46,22 +60,53 @@ from spare_change.guard import REAL, TRIAGE_MARKER, hold_writes
 ISSUE_LIMIT = 1000
 
 REPORT_SECTIONS = (
-    "Summary",
+    "Problem",
     "Type",
     "Affected area",
     "Reproducibility",
+    "Evidence consulted",
     "Suggested labels",
-    "Size",
-    "Risk",
-    "agent-ok candidate",
+    "Acceptance criteria",
+    "Proposed solution",
+    "Alternatives rejected",
+    "Plan",
+    "Test plan",
+    "Decisions made",
+    "Size, risk and dependencies",
+    "Ready for agent",
     "Open questions for the owner",
+    "Not verified",
     "Suggested next step",
 )
+
+# Bold-labelled sections every grooming comment must have
+# (templates/triage-comment.md), in order.
+COMMENT_SECTIONS = (
+    "Problem",
+    "Acceptance criteria",
+    "Plan",
+    "Decisions",
+    "Size / risk / deps / ready",
+)
+# Optional: omitted when there are none.
+OPEN_QUESTIONS = "Open questions"
+MAX_OPEN_QUESTIONS = 2
+# Above this many words, `task done` and `task check-comment` warn.
+MAX_COMMENT_WORDS = 300
+# The issue lifecycle every grooming comment links to, instead of explaining it.
+SPARE_CHANGE_REPO = "theraccoonbear/spare-change"
+PROCESS_URL = f"https://github.com/{SPARE_CHANGE_REPO}/blob/main/docs/PROCESS.md"
+_BOLD_LABEL = re.compile(r"^\*\*([^*]+?)\*\*:?")
+_NUMBERED = re.compile(r"^\d+[.)]\s+\S")
+_CHECKBOX = re.compile(r"^[-*]\s+\[[ xX]\]\s+\S")
+_NONE = re.compile(r"^none\.?$", re.I)
 
 CLOSED_AS = ("not-planned", "duplicate")
 COMMENT_ACTIONS = ("created", "updated")
 # Statuses that count as triaged: skipped by `task next` while unchanged.
 TRIAGED = ("done", "held")
+# Status set by `task retriage`: picked again by `task next`.
+PENDING = "pending"
 ONE_ISSUE_ENV = "SPARE_CHANGE_ONE_ISSUE"
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 
@@ -305,6 +350,108 @@ def missing_sections(text: str) -> list[str]:
     return [s for s in REPORT_SECTIONS if s.lower() not in headings]
 
 
+def comment_sections(text: str) -> dict[str, list[str]]:
+    """Bold-labelled sections of a grooming comment: {label lower: lines}.
+
+    A section starts at a line beginning `**Label**` or `**Label:**`; its
+    lines are the rest of that line plus the following non-blank lines, up to
+    the next such label or the closing <sub> line."""
+    out: dict[str, list[str]] = {}
+    lines: list[str] | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = _BOLD_LABEL.match(line)
+        if m:
+            lines = out.setdefault(m.group(1).strip().rstrip(":").lower(), [])
+            rest = line[m.end() :].strip()
+            if rest:
+                lines.append(rest)
+        elif line.startswith("<sub>"):
+            lines = None
+        elif lines is not None and line:
+            lines.append(line)
+    return out
+
+
+def _numbered_items(lines: list[str]) -> list[str]:
+    items: list[str] = []
+    for x in lines:
+        if _NUMBERED.match(x):
+            items.append(x)
+        elif items:
+            items[-1] += " " + x
+    return items
+
+
+def comment_problems(text: str) -> list[str]:
+    """Why a grooming comment draft is not acceptable; [] when it is.
+
+    Checks the marker, every COMMENT_SECTIONS label, a checklist under
+    Acceptance criteria, a numbered plan, numbered decisions (or None), and,
+    when the optional Open questions section is there, at most
+    MAX_OPEN_QUESTIONS numbered questions, each with a recommended answer."""
+    problems: list[str] = []
+    if TRIAGE_MARKER not in text:
+        problems.append(f"the marker {TRIAGE_MARKER} is missing")
+    sections = comment_sections(text)
+    missing = [s for s in COMMENT_SECTIONS if s.lower() not in sections]
+    if missing:
+        problems.append(f"missing sections: {', '.join(missing)}")
+    criteria = sections.get("acceptance criteria")
+    if criteria is not None and not any(_CHECKBOX.match(x) for x in criteria):
+        problems.append("Acceptance criteria needs a checklist of testable items (- [ ] ...)")
+    plan = sections.get("plan")
+    if plan is not None and not _numbered_items(plan):
+        problems.append("Plan needs numbered steps")
+    decisions = sections.get("decisions")
+    if decisions is not None and not (
+        _numbered_items(decisions) or (decisions and _NONE.match(decisions[0]))
+    ):
+        problems.append("Decisions needs numbered decisions, or None")
+    questions = sections.get(OPEN_QUESTIONS.lower())
+    if questions is not None:
+        items = _numbered_items(questions)
+        if not items:
+            problems.append("Open questions must be numbered; omit the section when there are none")
+        if len(items) > MAX_OPEN_QUESTIONS:
+            problems.append(
+                f"{len(items)} open questions; at most {MAX_OPEN_QUESTIONS} are allowed."
+                " Settle the rest from the evidence and list them under Decisions"
+            )
+        for i, item in enumerate(items, 1):
+            if "recommend" not in item.lower():
+                problems.append(f"open question {i} has no recommended answer")
+    return problems
+
+
+def comment_words(text: str) -> int:
+    """Visible words in a comment, without the hidden marker and the footer."""
+    lines = [
+        ln for ln in text.splitlines() if TRIAGE_MARKER not in ln and not ln.startswith("<sub>")
+    ]
+    return len(" ".join(lines).split())
+
+
+def comment_warnings(text: str) -> list[str]:
+    """Advice that does not block `task done`: a comment that is too long."""
+    words = comment_words(text)
+    if words > MAX_COMMENT_WORDS:
+        return [
+            f"the comment has {words} words; keep it under about {MAX_COMMENT_WORDS}"
+            " (the detail belongs in the report)"
+        ]
+    return []
+
+
+def check_comment(path: Path) -> tuple[list[str], list[str]]:
+    """(problems, warnings) for the draft at PATH."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [f"comment draft {path} cannot be read"], []
+    return comment_problems(text), comment_warnings(text)
+
+
 def issue_updated_at(repo: str, number: int, runner: Runner) -> str | None:
     argv = [REAL["gh"], "issue", "view", str(number), "-R", repo, "--json", "updatedAt"]
     proc = runner(argv)
@@ -384,6 +531,15 @@ def mark_done(
             f"held task needs its comment draft at {draft}, starting with the marker"
             f" {TRIAGE_MARKER}"
         )
+    if comment_url and not draft.is_file():
+        raise TaskError(f"the posted comment's draft must be kept at {draft}")
+    if draft.is_file():
+        problems, warnings = check_comment(draft)
+        for warning in warnings:
+            if warn:
+                warn(f"comment draft {draft}: {warning}")
+        if problems:
+            raise TaskError(f"comment draft {draft}: " + "; ".join(problems))
     path = Path(report).expanduser()
     if not path.is_file() or path.stat().st_size == 0:
         raise TaskError(f"report {path} does not exist or is empty")
@@ -400,6 +556,7 @@ def mark_done(
             f"{repo.name}#{number} is not the current task"
             + (f" (current: {current['repo']}#{current['number']})" if current else " (none)")
         )
+    earlier = data["issues"].get(key(repo.name, number)) or {}
     rec = {
         "status": "held" if held else "done",
         "updated_at": current.get("updated_at", ""),
@@ -415,6 +572,11 @@ def mark_done(
         "closed_as": closed_as,
         "updated_at_after": None,
     }
+    if earlier.get("history"):
+        rec["history"] = earlier["history"]
+    if earlier.get("comment_url") and not comment_url:
+        # A re-triaged issue keeps the URL of the comment that a later post edits.
+        rec["previous_comment_url"] = earlier["comment_url"]
     if comment_url or labels or closed_as:
         # Our own writes changed updatedAt; remember the new value so the
         # issue is not picked again for them.
@@ -468,7 +630,9 @@ def progress(cfg: Config) -> list[dict]:
     out = []
     for repo in cfg.repos_by_priority():
         prefix = f"{repo.name}#"
-        done = [v for k, v in data["issues"].items() if k.startswith(prefix)]
+        recs = [v for k, v in data["issues"].items() if k.startswith(prefix)]
+        done = [v for v in recs if v.get("status") in TRIAGED]
+        pending = sum(1 for v in recs if v.get("status") == PENDING)
         last = max((v.get("done_at", "") for v in done), default="")
         commented = sum(1 for v in done if v.get("commented"))
         held = sum(1 for v in done if v.get("status") == "held")
@@ -480,6 +644,7 @@ def progress(cfg: Config) -> list[dict]:
                 "triaged": len(done),
                 "commented": commented,
                 "held": held,
+                "pending": pending,
                 "last_done": last or None,
             }
         )
@@ -509,6 +674,71 @@ def render_template(task: dict, today: str | None = None) -> str:
 
 
 def render_comment_template(today: str | None = None) -> str:
-    """The triage comment skeleton, dated `today` (None: the clock's date)."""
+    """The grooming comment skeleton, dated `today` (None: the clock's date)."""
     date = today or clock.day(clock.now())
-    return templates.render("triage-comment.md", marker=TRIAGE_MARKER, date=date)
+    return templates.render(
+        "triage-comment.md", marker=TRIAGE_MARKER, date=date, process_url=PROCESS_URL
+    )
+
+
+def _archive(path: Path, stamp: str) -> str | None:
+    """Move PATH into history/ next to it, as NAME-STAMP; return the new path."""
+    if not path.is_file():
+        return None
+    stem, _, suffix = path.name.partition(".")
+    dest = path.parent / "history" / f"{stem}-{stamp}.{suffix}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    path.replace(dest)
+    return str(dest)
+
+
+def retriage(cfg: Config, repo_name: str, numbers: list[int] | None = None) -> dict:
+    """Owner command: queue triaged issues of REPO for triage again.
+
+    Every done or held issue (or only NUMBERS) gets status "pending"; the
+    earlier record is appended to its "history" and its report and comment
+    draft move to history/. Returns {"queued": [N...], "skipped": {N: why}}.
+    No GitHub access; the posted comment stays and the next post edits it.
+    """
+    repo = cfg.repo(repo_name)
+    if repo is None:
+        raise TaskError(f"repo {repo_name} is not in the config")
+    store, data = Store.load()
+    prefix = f"{repo.name.lower()}#"
+    known = {int(k.split("#", 1)[1]): k for k in data["issues"] if k.lower().startswith(prefix)}
+    wanted = sorted(set(numbers)) if numbers else sorted(known)
+    now = events.now_iso()
+    stamp = now.replace(":", "").replace("-", "")
+    current = data.get("current") or {}
+    queued: list[int] = []
+    skipped: dict[int, str] = {}
+    for n in wanted:
+        k = known.get(n)
+        rec = data["issues"].get(k) if k else None
+        if rec is None:
+            skipped[n] = "never triaged"
+            continue
+        if (
+            current.get("repo", "").lower() == repo.name.lower()
+            and int(current.get("number", -1)) == n
+        ):
+            skipped[n] = "it is the current task"
+            continue
+        if rec.get("status") not in TRIAGED:
+            skipped[n] = f"status is {rec.get('status')}"
+            continue
+        snapshot = {x: v for x, v in rec.items() if x != "history"}
+        snapshot["report_archived"] = _archive(report_path(repo, n), stamp)
+        snapshot["comment_path_archived"] = _archive(comment_path(repo, n), stamp)
+        data["issues"][k] = {
+            "status": PENDING,
+            "title": rec.get("title", ""),
+            "comment_url": rec.get("comment_url"),
+            "retriage_requested_at": now,
+            "history": [*(rec.get("history") or []), snapshot],
+        }
+        queued.append(n)
+    store.save(data)
+    if queued:
+        events.emit("task.retriage", {"repo": repo.name, "numbers": queued}, source="owner")
+    return {"repo": repo.name, "queued": queued, "skipped": skipped}

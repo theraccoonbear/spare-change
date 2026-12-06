@@ -12,7 +12,7 @@ import pytest
 from spare_change import agent, guard, post, tasks
 from spare_change.config import ConfigError, parse_config
 from spare_change.guard import REAL, TRIAGE_MARKER
-from test_tasks import FakeGh, issue, write_report
+from test_tasks import GROOMED_SECTIONS, FakeGh, issue, write_report
 
 # Broker, guard and task code stamps events and dates with the entry-point
 # clock (spare_change.clock.now); a fixed time is injected for every test.
@@ -30,14 +30,22 @@ REPOS = [
 CFG = parse_config({"autonomy": {"mode": "comment", "attribution_label": ""}, "repos": REPOS})
 ATTR = parse_config({"autonomy": {"mode": "comment"}, "repos": REPOS})
 
-TAGGED = f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n- **Type:** bug\n"
+# Everything after the header: valid grooming sections, so `task done` accepts it.
+REST = f"- **Type:** bug\n\n{GROOMED_SECTIONS}"
+TAGGED = f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n{REST}"
 # The header held drafts were rendered with before the bot tag (as in the files).
 OLD_HEADER = (
     "**Automated triage** by the repo owner's Spare Change agent. The owner reviews\n"
     "it; it may be wrong.\n"
 )
-OLD = f"{TRIAGE_MARKER}\n{OLD_HEADER}\n- **Type:** bug\n"
-BARE = f"{TRIAGE_MARKER}\n- **Type:** bug\n"
+OLD = f"{TRIAGE_MARKER}\n{OLD_HEADER}\n{REST}"
+# The bot tag drafts carried before comments were called grooming.
+TRIAGE_TAG = (
+    "\N{ROBOT FACE} **Automated triage** by the repo owner's Spare Change agent."
+    " The owner reviews it; it may be wrong."
+)
+OLD_TRIAGE = f"{TRIAGE_MARKER}\n{TRIAGE_TAG}\n\n{REST}"
+BARE = f"{TRIAGE_MARKER}\n{REST}"
 
 
 def write_draft(repo="o/c", number=2, body=None):
@@ -431,7 +439,7 @@ def test_post_triage_repo_refused(tmp_path):
 def test_bot_tag_matches_the_template():
     rendered = tasks.render_comment_template()
     assert rendered.splitlines()[:2] == [TRIAGE_MARKER, post.BOT_TAG]
-    assert post.BOT_TAG.startswith("\N{ROBOT FACE} **Automated triage**")
+    assert post.BOT_TAG.startswith("\N{ROBOT FACE} Groomed by Spare Change")
 
 
 @pytest.mark.parametrize(
@@ -441,7 +449,7 @@ def test_bot_tag_matches_the_template():
         (OLD, TAGGED, "replaced"),
         # The old header on one line, or wrapped elsewhere, is still the old header.
         (
-            f"{TRIAGE_MARKER}\n{' '.join(OLD_HEADER.split())}\n\n- **Type:** bug\n",
+            f"{TRIAGE_MARKER}\n{' '.join(OLD_HEADER.split())}\n\n{REST}",
             TAGGED,
             "replaced",
         ),
@@ -451,7 +459,8 @@ def test_bot_tag_matches_the_template():
             f"{TRIAGE_MARKER}\n\n{post.BOT_TAG}\n\n- **Type:** bug\n",
             "replaced",
         ),
-        (BARE, f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n- **Type:** bug\n", "added"),
+        (OLD_TRIAGE, TAGGED, "replaced"),
+        (BARE, f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n{REST}", "added"),
         (
             f"{TRIAGE_MARKER}\n**Automated triage** of this issue\n",
             f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n**Automated triage** of this issue\n",
@@ -464,7 +473,10 @@ def test_ensure_bot_tag(body, want, action):
     assert post.ensure_bot_tag(body) == (want, action)
 
 
-@pytest.mark.parametrize("body,action", [(TAGGED, "kept"), (OLD, "replaced"), (BARE, "added")])
+@pytest.mark.parametrize(
+    "body,action",
+    [(TAGGED, "kept"), (OLD, "replaced"), (OLD_TRIAGE, "replaced"), (BARE, "added")],
+)
 def test_post_guarantees_the_bot_tag(tmp_path, body, action):
     held(tmp_path, suggested=(), body=body)
     gh = FakePostGh()
@@ -473,8 +485,9 @@ def test_post_guarantees_the_bot_tag(tmp_path, body, action):
     assert len(gh.bodies) == 1
     posted = gh.bodies[0]
     assert posted.splitlines()[:2] == [TRIAGE_MARKER, post.BOT_TAG]
-    assert posted.count("Automated triage") == 1
-    assert posted.endswith("- **Type:** bug\n")
+    assert posted.count(post.BOT_TAG) == 1
+    assert "Automated triage" not in posted
+    assert posted.endswith(REST)
     # The draft is left as the agent wrote it; a changed body is posted from a copy.
     draft = tasks.comment_path("o/c", 2)
     assert draft.read_text() == body
