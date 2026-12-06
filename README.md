@@ -17,6 +17,7 @@ grooming to merge, and the branch naming rule, is in
 
 - podman with `podman compose` (podman-compose), and `make`. Nothing else is
   needed on the host: tests, lint and formatting run in a container.
+  Docker with `docker compose` works too (`CONTAINER=docker`; see "Docker").
 - A Claude subscription (Pro or Max). It is tested on Max only. Pro is
   expected to work because the thresholds are percentages of the 5-hour and
   weekly limits; that expectation is unverified.
@@ -777,6 +778,62 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 The container runs `tini -- spare-change dispatch`, which loops and exits
 promptly on SIGTERM.
 
+## Docker
+
+Podman is the default and the tested setup. Docker works through one switch:
+`CONTAINER=docker`, as a make argument (`make up CONTAINER=docker`) or
+exported in the shell. With `CONTAINER` unset, make uses podman when it is
+installed, otherwise docker, so podman stays the default when both are
+present. `COMPOSE` defaults to `$(CONTAINER) compose`, here `docker compose`.
+
+Status: Linux with rootful Docker (the usual install, your user in the
+`docker` group) is verified in CI on every pull request (the `docker` job,
+see "CI"). macOS (Docker Desktop), Windows and rootless Docker are
+unverified.
+
+Requirements: Docker Engine with buildx (`make build` passes
+`--build-context`; `docker build` uses buildx by default) and Docker Compose
+2.24 or later (`compose.docker.yaml` uses the `!override` tag).
+
+With docker, make (and `scripts/rotate-secret.sh`) set
+`COMPOSE_FILE=compose.yaml:compose.docker.yaml`, so every compose command
+also reads the override file `compose.docker.yaml`. Podman never reads it,
+and nothing changes for podman. Running compose by hand takes the same
+files: `docker compose -f compose.yaml -f compose.docker.yaml ...`. The
+override changes three things.
+
+- **Secrets are files.** Plain `docker compose` has no `docker secret
+  create` without Swarm. The two tokens live in
+  `${XDG_CONFIG_HOME:-~/.config}/spare-change/secrets/` (directory mode 0700,
+  files mode 0600; `SPARE_CHANGE_SECRETS_DIR` overrides the directory), and
+  compose `secrets: file:` bind-mounts each read-only into its one service
+  at the same `/run/secrets/NAME` path as under podman. `make
+  secrets-import`, `make rotate-gh-token` and `make rotate-claude-token`
+  write these files instead of podman secrets, with the same rules: values
+  on stdin or a hidden prompt, lengths printed, never values. See "Secrets"
+  for why this is weaker.
+- **The image's user gets your uid.** The container runs as the user
+  `agent`, uid 1000 in the podman image. With docker, `make build` passes
+  `--build-arg AGENT_UID=$(id -u)` (override with `AGENT_UID=N`; uid 0 is
+  refused). Rootful Docker does not remap uids, so the container user then
+  owns what you own: it can read the 0600 secret files and write the
+  dispatcher status directory. An image built for another uid cannot read
+  the secret files; `make logs` then shows the token as `unreadable(...)`.
+- **No `:U` on the dispatcher status mount.** Under podman, `:U` chowns
+  `~/.local/state/spare-change/dispatcher` to the container user. Docker
+  has no such option (Docker Compose ignores it), so the override mounts
+  that directory `rw,z` without it. `make up` creates it mode 0755, owned by
+  you and therefore by the container user, which writes
+  `dispatcher-status.json` there for the host recorder. The host-usage
+  directory stays read-only and needs no change: the recorder writes its
+  files mode 0644. `:z` relabels for SELinux and is accepted on hosts
+  without it.
+
+The named volumes (agent home, broker state, broker socket) are created by
+Docker from the image, owned by the image's `agent` uid. After rebuilding
+with a different `AGENT_UID`, remove them (`docker compose down -v`, which
+also deletes agent state) or they keep the old owner.
+
 ## Secrets
 
 The two tokens are podman secrets, each mounted into only the service that
@@ -792,6 +849,23 @@ The app reads `GH_TOKEN_FILE` and `CLAUDE_CODE_OAUTH_TOKEN_FILE` first. The
 plain `GH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` variables still work as a
 fallback, with a warning; `spare-change status` and the dispatcher's
 startup line show which source is used (and the length, never the value).
+
+With Docker (`CONTAINER=docker`) the same names are files instead,
+`${XDG_CONFIG_HOME:-~/.config}/spare-change/secrets/NAME`, mounted at the same
+paths (see "Docker"). That fallback is weaker than podman secrets:
+
+- The value sits in a plain file in your config directory, protected only by
+  its mode (0600, directory 0700): any process running as you, and root, can
+  read it, and backups or dotfile syncs of `~/.config` pick it up unless
+  excluded. Podman keeps secrets in its own store, out of the way of such
+  tools, and can hold them with an external driver (for example `pass`)
+  instead of on disk. Podman's default `file` driver also stores the value
+  unencrypted, in a 0700 directory under its storage, so the gap is smaller
+  with that default.
+- The container sees a read-only bind mount of the host file itself, not a
+  copy made by the container engine.
+
+Swarm's `docker secret` is not used, because it needs a Swarm.
 
 - Migration: `make secrets-import` reads `CLAUDE_CODE_OAUTH_TOKEN` and
   `GH_TOKEN` from `.env` without printing them, creates the secrets, checks
@@ -1015,7 +1089,7 @@ container and is not reachable through the broker socket.
 ## CI
 
 `.github/workflows/ci.yml` runs on every pull request and every push to
-`main`, as four jobs. Each calls a script in `scripts/` so the same steps can
+`main`, as five jobs. Each calls a script in `scripts/` so the same steps can
 be read and run outside Actions:
 
 | Job | What it does |
@@ -1024,6 +1098,7 @@ be read and run outside Actions:
 | `test` | `scripts/ci-dev.sh test`: the same image, `pytest` with no network. The `dev` stage does not use the Claude Code binary, so CI never downloads it. |
 | `shellcheck` | `scripts/ci-shellcheck.sh`: shellcheck on the shell scripts. |
 | `gitleaks` | `scripts/ci-gitleaks.sh`: `scripts/gitleaks.sh history` with docker, using the image pinned by digest, over the full history. |
+| `docker` | `scripts/fetch-claude.sh` (the binary cached with `actions/cache`, sha256 checked), then `scripts/ci-docker.sh`: validates `compose.yaml` plus `compose.docker.yaml`, builds the runtime image with `make build CONTAINER=docker`, and runs a dry-run smoke test with dummy secret files (see "Docker"). No real tokens. |
 
 The workflow needs no secrets and has read-only `contents` permission. Actions
 are pinned to commit SHAs; update the SHA and the version comment together.
@@ -1059,8 +1134,7 @@ gh api --method POST repos/theraccoonbear/spare-change/rulesets --input - <<'JSO
 JSON
 ```
 
-Run the workflow on a pull request first so the check names exist. Docker
-builds of the runtime image are tracked in issue #9.
+Run the workflow on a pull request first so the check names exist.
 
 ## Python tooling in this repo
 

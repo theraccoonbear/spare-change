@@ -1,0 +1,29 @@
+# Docker override for compose.yaml. Only used with Docker:
+#
+#   docker compose -f compose.yaml -f compose.docker.yaml ...
+#
+# `make ... CONTAINER=docker` sets COMPOSE_FILE=compose.yaml:compose.docker.yaml,
+# so every make target and script picks it up. Podman never reads this file.
+#
+# What changes under Docker (README, "Docker"):
+#   - Secrets: plain docker compose has no `docker secret create` without
+#     Swarm, so the two tokens are files, bind-mounted read-only at the same
+#     /run/secrets/NAME paths. `make secrets-import` and `make rotate-*-token`
+#     write them (dir 0700, files 0600). The directory is
+#     SPARE_CHANGE_SECRETS_DIR (the Makefile sets it from
+#     ${XDG_CONFIG_HOME:-~/.config}/spare-change/secrets).
+#   - Ownership: Docker has no `:U` mount option. `make build` with docker
+#     builds the image with AGENT_UID set to your uid, so under rootful Docker
+#     the container user owns the same files you do: it can read the 0600
+#     secret files and write the dispatcher status dir without a chown.
+services:
+  spare-change:
+    volumes:
+      # Same target as in compose.yaml, which this entry replaces: no U.
+      - ${HOME}/.local/state/spare-change/dispatcher:/var/lib/spare-change/dispatcher:rw,z
+
+secrets:
+  spare-change-gh-token: !override
+    file: ${SPARE_CHANGE_SECRETS_DIR:-${HOME}/.config/spare-change/secrets}/spare-change-gh-token
+  spare-change-claude-token: !override
+    file: ${SPARE_CHANGE_SECRETS_DIR:-${HOME}/.config/spare-change/secrets}/spare-change-claude-token

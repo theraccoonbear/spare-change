@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Move the two tokens from .env into podman secrets.
+# Move the two tokens from .env into podman secrets (or, with CONTAINER=docker,
+# into secret files; see scripts/secret-store.sh).
 #
 #   scripts/secrets-import.sh [ENV_FILE]     (default: .env)
 #
 # For each of CLAUDE_CODE_OAUTH_TOKEN and GH_TOKEN found in ENV_FILE:
-#   1. create (or replace) the podman secret from the value, on stdin;
+#   1. create (or replace) the secret from the value, on stdin;
 #   2. verify that the secret exists and has the same length;
 # and only when every token found was verified, remove those lines from
 # ENV_FILE. Other lines (DRY_RUN and so on) are kept. No value is printed:
@@ -12,7 +13,8 @@
 set -euo pipefail
 
 env_file=${1:-.env}
-podman=${CONTAINER:-podman}
+# shellcheck source=/dev/null
+. "$(dirname "${BASH_SOURCE[0]}")/secret-store.sh"
 
 declare -A secret_for=(
     [CLAUDE_CODE_OAUTH_TOKEN]=spare-change-claude-token
@@ -38,30 +40,25 @@ value_of() {
     printf '%s' "$line"
 }
 
-secret_length() {
-    timeout 30 "$podman" secret inspect --showsecret --format '{{.SecretData}}' "$1" \
-        </dev/null 2>/dev/null | tr -d '\n' | wc -c
-}
-
 verified=()
 for var in CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN; do
     secret=${secret_for[$var]}
     value=$(value_of "$var")
     if [ -z "$value" ]; then
-        if timeout 30 "$podman" secret exists "$secret" </dev/null; then
-            echo "$var: not in $env_file; secret $secret already exists ($(secret_length "$secret") chars)"
+        if secret_exists "$secret"; then
+            echo "$var: not in $env_file; $(secret_where "$secret") already exists ($(secret_length "$secret") chars)"
         else
-            echo "$var: not in $env_file and no secret $secret; set it with make rotate-*-token" >&2
+            echo "$var: not in $env_file and no $(secret_where "$secret"); set it with make rotate-*-token" >&2
         fi
         continue
     fi
-    printf '%s' "$value" | timeout 30 "$podman" secret create --replace "$secret" - >/dev/null
+    printf '%s' "$value" | secret_put "$secret"
     got=$(secret_length "$secret")
     if [ "$got" -ne "${#value}" ]; then
-        echo "$var: secret $secret has $got chars, expected ${#value}; $env_file left unchanged" >&2
+        echo "$var: $(secret_where "$secret") has $got chars, expected ${#value}; $env_file left unchanged" >&2
         exit 1
     fi
-    echo "$var: stored as podman secret $secret (${#value} chars, verified)"
+    echo "$var: stored as $(secret_where "$secret") (${#value} chars, verified)"
     verified+=("$var")
 done
 unset value
