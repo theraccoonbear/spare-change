@@ -468,3 +468,428 @@ def test_unexpected_exception_counts_as_an_error_tick(monkeypatch):
     assert loop.step(RESET - 300) == 60
     assert not loop.last.ok
     assert agent.calls == [("stop", 0.0)]
+
+
+# --- fail safe while config.toml is invalid ----------------------------------------
+
+
+def invalid_loop(cfg_file, agent, source, out=None):
+    """A Loop on a real ConfigKeeper whose first load is good."""
+    keeper = dispatcher.ConfigKeeper(out=io.StringIO())
+    loop = dispatcher.Loop(
+        keeper, runner=agent, sources=lambda now: [source], out=out or io.StringIO()
+    )
+    return keeper, loop
+
+
+def step_at(loop, agent, source, t):
+    source.now = agent.clock = t
+    return loop.step(t)
+
+
+def break_config(cfg_file):
+    good = cfg_file.read_text()
+    cfg_file.write_text(unknown_key(good))
+    return good
+
+
+@pytest.mark.parametrize("decision", ["START", "KEEP", "STOP", "NODATA"])
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("probe", [False, True])
+def test_apply_config_invalid(decision, running, probe):
+    from spare_change.decide import Decision, apply_config_invalid
+
+    before = Decision(decision, ["x", "run_time_cap"], {"open": 5}, probe=probe)
+    after = apply_config_invalid(before, running)
+    if decision == "NODATA":
+        assert after is before
+        return
+    assert after.decision != "START"
+    assert not after.probe
+    assert after.reasons == ["config_invalid", "x", "run_time_cap"]
+    assert after.metrics == {"open": 5}
+    if decision == "STOP" or running:
+        assert after.decision == "STOP"
+    else:
+        assert after.decision == "KEEP"
+
+
+STATES = ["STOPPED", "RUNNING", "WAITING", "RUNNING_BACKGROUND", "MISSING", "STARTING"]
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_invalid_config_never_starts_in_any_state(cfg_file, state, events_lines):
+    agent = Agent(state)
+    source = Source()
+    keeper, loop = invalid_loop(cfg_file, agent, source)
+    keeper.load(RESET - 1600)  # the last good config
+    break_config(cfg_file)
+    # Every tick from 25 minutes before the reset (a START window for this
+    # config) to past it: nothing is started.
+    for t in range(int(RESET - 1500), int(RESET + 600), 60):
+        if agent._state == "STOPPED" and state != "STOPPED":
+            agent._state = state  # whatever it is, it shows up again
+        step_at(loop, agent, source, t)
+        assert " action=start " not in loop.last.line
+    assert all(c[0] != "start" for c in agent.calls)
+    assert not [e for e in events_lines() if e["type"] == "agent.started"]
+
+
+def test_the_same_ticks_start_with_a_valid_config(cfg_file):
+    # The control for the test above: this timeline starts the agent.
+    agent = Agent("STOPPED")
+    source = Source()
+    _keeper, loop = invalid_loop(cfg_file, agent, source)
+    step_at(loop, agent, source, RESET - 1500)
+    assert agent.calls == [("start", RESET - 1500)]
+
+
+def test_invalid_config_blocks_a_probe_start(cfg_file):
+    agent = Agent("STOPPED")
+    source = Source()
+    keeper, loop = invalid_loop(cfg_file, agent, source)
+    keeper.load(RESET - 1600)
+    break_config(cfg_file)
+    real_read = source.read
+
+    def stale():
+        r = real_read()
+        return Reading(
+            now=None,
+            updated_at=source.now - 3600,
+            is_stale=False,
+            five_hour=r.five_hour,
+            seven_day=r.seven_day,
+        )
+
+    source.read = stale
+    step_at(loop, agent, source, RESET - 1500)
+    assert "decision=KEEP" in loop.last.line
+    assert "reasons=config_invalid,stale_projected" in loop.last.line
+    assert agent.calls == []
+
+
+def test_invalid_config_blocks_a_schedule_only_start():
+    from spare_change.quota import NullQuota
+
+    cfg = parse_config(
+        {"dispatcher": {"dry_run": False}, "schedule": {"open_window_hours": ["00:00-00:00"]}}
+    )
+    agent = Agent("STOPPED")
+    res = dispatcher.tick(cfg, now=RESET, out=io.StringIO(), runner=agent, sources=[NullQuota()])
+    assert res.decision == "START" and agent.calls == [("start", 0.0)]
+    agent = Agent("STOPPED")
+    res = dispatcher.tick(
+        cfg,
+        now=RESET,
+        out=io.StringIO(),
+        runner=agent,
+        sources=[NullQuota()],
+        config_invalid=True,
+    )
+    assert res.decision == "KEEP" and agent.calls == []
+
+
+def test_a_running_agent_is_stopped_with_config_invalid(cfg_file, events_lines):
+    agent = Agent("STOPPED")
+    source = Source()
+    _keeper, loop = invalid_loop(cfg_file, agent, source)
+    step_at(loop, agent, source, RESET - 1500)
+    assert agent._state == "RUNNING"
+    break_config(cfg_file)
+    step_at(loop, agent, source, RESET - 1200)
+    assert agent.calls[-1] == ("stop", RESET - 1200)
+    assert "decision=STOP" in loop.last.line and "reasons=config_invalid" in loop.last.line
+    (ev,) = [e for e in events_lines() if e["type"] == "agent.stopped"]
+    assert ev["data"]["reasons"][0] == "config_invalid"
+    run = json.loads((dispatcher.paths.state_dir() / "run.json").read_text())
+    assert run["started_at"] is None and run.get("cap_until") is None
+
+
+def test_stops_of_the_last_good_config_still_apply(cfg_file, events_lines):
+    # run_time_cap: the stop keeps its reason and its cooldown.
+    agent = Agent("STOPPED")
+    source = Source(reset=RESET + 3 * 3600)
+    _keeper, loop = invalid_loop(cfg_file, agent, source)
+    step_at(loop, agent, source, RESET - 1500)
+    agent._state = "RUNNING"
+    run = dispatcher.RunState()
+    run.data.update(started_at=RESET - 1500 - 40 * 60, probe=False, observed=False)
+    run.save()
+    break_config(cfg_file)
+    step_at(loop, agent, source, RESET - 1500 + 60)
+    assert "decision=STOP" in loop.last.line and " reasons=config_invalid," in loop.last.line
+    assert "run_time_cap" in loop.last.line
+    assert json.loads(run.path.read_text())["cap_until"] is not None
+
+
+def test_reset_imminent_and_failsafe_still_stop_while_invalid(cfg_file, events_lines):
+    agent = Agent("RUNNING")
+    source = Source()
+    keeper, loop = invalid_loop(cfg_file, agent, source)
+    keeper.load(RESET - 1600)
+    break_config(cfg_file)
+    # A deciding tick near the reset: STOP with reset_imminent kept.
+    step_at(loop, agent, source, RESET - 120)
+    assert "reasons=config_invalid" in loop.last.line and "reset_imminent" in loop.last.line
+    # An error tick near the reset: the fail-safe stop of #16.
+    agent._state = "RUNNING"
+    source.fail = True
+    step_at(loop, agent, source, RESET - 100)
+    stops = [e for e in events_lines() if e["type"] == "agent.stopped"]
+    assert stops[-1]["data"]["reasons"] == ["reset_imminent", "tick_error"]
+
+
+def test_error_tick_while_invalid_stops_a_running_agent(cfg_file, events_lines):
+    agent = Agent("RUNNING")
+    source = Source()
+    source.fail = True
+    keeper, loop = invalid_loop(cfg_file, agent, source)
+    keeper.load(RESET - 7200)
+    break_config(cfg_file)
+    step_at(loop, agent, source, RESET - 3600)  # far from any reset
+    assert not loop.last.ok
+    assert agent.calls == [("stop", RESET - 3600)]
+    (ev,) = [e for e in events_lines() if e["type"] == "agent.stopped"]
+    assert ev["data"]["reasons"] == ["config_invalid", "tick_error"]
+    assert ev["data"]["failsafe"] is True
+
+
+def test_nodata_tick_while_invalid_stops_a_running_agent(cfg_file, events_lines):
+    agent = Agent("RUNNING")
+    source = Source()
+    source.none = True
+    keeper, loop = invalid_loop(cfg_file, agent, source)
+    keeper.load(RESET - 7200)
+    break_config(cfg_file)
+    step_at(loop, agent, source, RESET - 3600)
+    assert loop.last.decision == NODATA
+    (ev,) = [e for e in events_lines() if e["type"] == "agent.stopped"]
+    assert ev["data"]["reasons"] == ["config_invalid", "nodata"]
+
+
+def test_unknown_state_while_invalid_is_stopped_once(cfg_file):
+    agent = Agent("RUNNING")
+    agent.fail_state = True
+    source = Source()
+    keeper, loop = invalid_loop(cfg_file, agent, source)
+    keeper.load(RESET - 7200)
+    break_config(cfg_file)
+    for t in (RESET - 3600, RESET - 3300, RESET - 3000):
+        step_at(loop, agent, source, t)
+    assert agent.calls == [("stop", RESET - 3600)]
+
+
+def test_invalid_config_in_dry_run_only_logs(cfg_file, monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "true")
+    agent = Agent("RUNNING")
+    source = Source()
+    source.fail = True
+    out = io.StringIO()
+    keeper, loop = invalid_loop(cfg_file, agent, source, out)
+    keeper.load(RESET - 7200)
+    break_config(cfg_file)
+    step_at(loop, agent, source, RESET - 3600)
+    assert agent.calls == []
+    assert "config.toml is invalid, agent state RUNNING (dry_run: not stopped)" in out.getvalue()
+
+
+def test_recovery_allows_a_start_again(cfg_file, events_lines):
+    agent = Agent("STOPPED")
+    source = Source()
+    keeper, loop = invalid_loop(cfg_file, agent, source)
+    keeper.load(RESET - 1700)
+    good = break_config(cfg_file)
+    step_at(loop, agent, source, RESET - 1600)
+    assert agent.calls == []
+    cfg_file.write_text(good)
+    step_at(loop, agent, source, RESET - 1500)
+    assert agent.calls == [("start", RESET - 1500)]
+    assert "config_invalid" not in loop.last.line
+
+
+def test_hourly_reminder_while_invalid(cfg_file, events_lines):
+    out = io.StringIO()
+    keeper = dispatcher.ConfigKeeper(out=out)
+    t0 = T1755
+    keeper.load(t0)
+    good = cfg_file.read_text()
+    cfg_file.write_text(unknown_key(good))
+    for k in range(1, 50):  # every 300 s for about 4 hours
+        keeper.load(t0 + 300 * k)
+    errs = [e for e in config_events(events_lines) if e["type"] == "error"]
+    assert [e["ts"] for e in errs] == [
+        clock_iso(t0 + 300),
+        clock_iso(t0 + 300 + 3600),
+        clock_iso(t0 + 300 + 7200),
+        clock_iso(t0 + 300 + 10800),
+        clock_iso(t0 + 300 + 14400),
+    ]
+    assert [e["data"]["reminder"] for e in errs] == [False, True, True, True, True]
+    assert all(e["data"]["invalid_since"] == clock_iso(t0 + 300) for e in errs)
+    errors = [line for line in out.getvalue().splitlines() if "level=ERROR" in line]
+    assert len(errors) == 5
+    assert "config still invalid since 2026-12-05T18:00:33Z" in errors[1]
+    # A new bad content is reported at once and restarts the hour.
+    cfg_file.write_text(good + "\n[budget\n")
+    keeper.load(t0 + 300 * 50)
+    keeper.load(t0 + 300 * 50 + 3599)
+    keeper.load(t0 + 300 * 50 + 3600)
+    later = [e for e in config_events(events_lines) if e["type"] == "error"][5:]
+    assert [(e["ts"], e["data"]["reminder"]) for e in later] == [
+        (clock_iso(t0 + 300 * 50), False),
+        (clock_iso(t0 + 300 * 50 + 3600), True),
+    ]
+    # Recovery ends the reminders.
+    cfg_file.write_text(good)
+    keeper.load(t0 + 300 * 70)
+    cfg_file.write_text(unknown_key(good))
+    keeper.load(t0 + 300 * 71)
+    keeper.load(t0 + 300 * 71 + 3599)
+    assert len([e for e in config_events(events_lines) if e["type"] == "error"]) == 8
+
+
+def test_reminder_with_alternating_bad_contents(cfg_file, events_lines):
+    keeper = dispatcher.ConfigKeeper(out=io.StringIO())
+    keeper.load(T1755)
+    good = cfg_file.read_text()
+    bad = [unknown_key(good), good + "\n[budget\n"]
+    for k in range(1, 30):
+        cfg_file.write_text(bad[k % 2])
+        keeper.load(T1755 + 300 * k)
+    ts = [e["ts"] for e in config_events(events_lines) if e["type"] == "error"]
+    # Each content once, then hourly from the last report.
+    assert ts == [
+        clock_iso(T1755 + 300),
+        clock_iso(T1755 + 600),
+        clock_iso(T1755 + 600 + 3600),
+        clock_iso(T1755 + 600 + 7200),
+    ]
+
+
+def clock_iso(t: float) -> str:
+    return dispatcher.clock.iso(t)
+
+
+@pytest.fixture
+def status_file(tmp_path, monkeypatch):
+    path = tmp_path / "host-dispatcher" / "dispatcher-status.json"
+    monkeypatch.setenv("SPARE_CHANGE_DISPATCHER_STATUS", str(path))
+    return path
+
+
+def test_status_file_contents(cfg_file, status_file):
+    keeper = dispatcher.ConfigKeeper(out=io.StringIO())
+    keeper.load(T1755)
+    assert json.loads(status_file.read_text()) == {
+        "config_ok": True,
+        "error_hash": None,
+        "since": None,
+        "updated_at": int(T1755),
+    }
+    assert status_file.stat().st_mode & 0o777 == 0o644
+    good = break_config(cfg_file)
+    keeper.load(T1755 + 60)
+    keeper.load(T1755 + 360)
+    data = json.loads(status_file.read_text())
+    assert data == {
+        "config_ok": False,
+        "error_hash": keeper.error["sha256"],
+        "since": "2026-12-05T17:56:33Z",
+        "updated_at": int(T1755 + 360),
+    }
+    assert data["error_hash"] == dispatcher.config_digest(unknown_key(good).encode())
+    text = status_file.read_text()
+    assert "Extra inputs" not in text and "budget" not in text
+    cfg_file.write_text(good)
+    keeper.load(T1755 + 660)
+    assert json.loads(status_file.read_text())["config_ok"] is True
+
+
+def test_status_file_at_startup_with_a_bad_config(cfg_file, status_file):
+    cfg_file.write_text("[dispatcher\n")
+    with pytest.raises(ConfigError):
+        dispatcher.ConfigKeeper(out=io.StringIO()).load(T1755)
+    data = json.loads(status_file.read_text())
+    assert data["config_ok"] is False and data["since"] == "2026-12-05T17:55:33Z"
+
+
+def test_status_file_unwritable_warns_once(cfg_file, tmp_path, monkeypatch):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("")
+    monkeypatch.setenv("SPARE_CHANGE_DISPATCHER_STATUS", str(blocker / "s.json"))
+    out = io.StringIO()
+    keeper = dispatcher.ConfigKeeper(out=out)
+    keeper.load(T1755)
+    keeper.load(T1755 + 300)
+    assert out.getvalue().count("level=WARN") == 1
+
+
+def test_no_status_file_without_the_env(cfg_file, tmp_path):
+    dispatcher.ConfigKeeper(out=io.StringIO()).load(T1755)
+    assert not list(tmp_path.rglob("dispatcher-status.json"))
+
+
+def test_status_decision_shows_config_invalid(cfg_file):
+    keeper = dispatcher.ConfigKeeper(out=io.StringIO())
+    good = keeper.load(T1755 - 60)
+    break_config(cfg_file)
+    keeper.load(T1755)
+    from spare_change.quota import NullQuota
+
+    out = io.StringIO()
+    status.render(
+        good,
+        out,
+        sources=[NullQuota()],
+        runner=Agent("RUNNING"),
+        agent_state="RUNNING",
+        broker_info=lambda: {"name": "x", "role": "dispatcher"},
+        now=RESET - 1500,
+        config_invalid=True,
+    )
+    text = out.getvalue()
+    assert "decision: STOP  action: stop" in text
+    assert "reasons: config_invalid" in text
+
+
+# --- spare-change config --check ----------------------------------------------------
+
+
+def test_config_check_ok(cfg_file, run_cli):
+    rc, out, _err = run_cli("config", "--check", str(cfg_file))
+    digest = dispatcher.config_digest(cfg_file.read_bytes())
+    assert rc == 0
+    assert out == f"OK: {cfg_file} (sha256 {digest})\n"
+
+
+def test_config_check_invalid(cfg_file, run_cli, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-secretvalue")
+    cfg_file.write_text(
+        unknown_key(cfg_file.read_text()).replace(
+            'agent_name = "spare-change"', 'agent_name = "sk-ant-oat01-secretvalue x"'
+        )
+    )
+    rc, out, _err = run_cli("config", "--check", str(cfg_file))
+    assert rc == 1
+    assert out.startswith("INVALID: invalid config")
+    assert "budget.reset_margin_secs: Extra inputs are not permitted" in out
+    assert "secretvalue" not in out
+
+
+def test_config_check_missing_file(tmp_path, run_cli):
+    rc, out, _err = run_cli("config", "--check", str(tmp_path / "nope.toml"))
+    assert rc == 1 and out.startswith("INVALID: cannot read config")
+
+
+def test_config_check_stdin(cfg_file, run_cli, monkeypatch):
+    class Stdin:
+        def __init__(self, data):
+            self.buffer = io.BytesIO(data)
+
+    monkeypatch.setattr(cli.sys, "stdin", Stdin(cfg_file.read_bytes()))
+    rc, out, _err = run_cli("config", "--check", "-")
+    assert rc == 0 and out.startswith("OK: <stdin> (sha256 ")
+    monkeypatch.setattr(cli.sys, "stdin", Stdin(b"[dispatcher\n"))
+    rc, out, _err = run_cli("config", "--check", "-")
+    assert rc == 1 and out.startswith("INVALID: cannot parse config <stdin>")

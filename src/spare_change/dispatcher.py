@@ -10,10 +10,20 @@ The loop (run_loop, Loop) adds two kinds of resilience:
                 file fails to load or validate, the loop keeps running on the
                 last config that did, emits one error event per distinct bad
                 file content and records the problem for `spare-change
-                status`. When the file is valid again it is used from the
-                next tick on and a config.reloaded event is emitted. At
-                startup there is no last good config, so a bad file still
-                stops the dispatcher.
+                status`. While the file stays invalid the error event and
+                an ERROR log line are repeated every hour. When the file is
+                valid again it is used from the next tick on and a
+                config.reloaded event is emitted. At startup there is no last
+                good config, so a bad file still stops the dispatcher.
+    fail safe   While config.toml is invalid the edit may have been meant to
+                tighten the rules, so the dispatcher never starts the agent
+                and stops a running one (reason config_invalid, see
+                decide.apply_config_invalid). Every STOP rule of the last
+                good config still applies.
+    status file Each tick writes a small dispatcher status file (config_ok,
+                error_hash, since, updated_at) to the path in env
+                SPARE_CHANGE_DISPATCHER_STATUS, which compose mounts on the
+                host for host/statusline-recorder.sh.
     tick errors A tick that errors (or finds no usage data) still sleeps
                 towards the last known 5h reset (plan_sleep), with a short
                 backoff that grows per consecutive error up to
@@ -47,11 +57,13 @@ from spare_change.config import (
     read_config_bytes,
 )
 from spare_change.decide import (
+    CONFIG_INVALID,
     NODATA,
     START,
     STOP,
     Decision,
     RunInfo,
+    apply_config_invalid,
     decide,
     decide_schedule_only,
     run_cap_until,
@@ -241,10 +253,15 @@ def tick(
     guard_critical=None,
     sources: Sequence[QuotaSource] | None = None,
     runner: AgentRunner | None = None,
+    config_invalid: bool = False,
 ) -> TickResult:
     """One dispatcher tick at time `now` (epoch seconds), or at clock() when
     now is None. Every decision, log line, event and state write of the tick
-    uses that one time. Never raises for expected failures."""
+    uses that one time. Never raises for expected failures.
+
+    config_invalid: config.toml does not load and `cfg` is the last good
+    config; the decision goes through decide.apply_config_invalid (no START,
+    a running agent is stopped)."""
     if now is None:
         if clock is None:
             raise TypeError("tick() needs now or clock")
@@ -296,6 +313,8 @@ def tick(
     for etype, data in run.observe(state, now, bool(pre.metrics.get("fresh")), reading):
         events.emit(etype, data, source="dispatcher", ts=now)
     decision = decide_now()
+    if config_invalid:
+        decision = apply_config_invalid(decision, state in RUNNING_STATES)
     action = plan_action(decision.decision, state)
 
     if not dry and action != "none":
@@ -462,8 +481,33 @@ def last_good_config(state: dict) -> Config | None:
         return None
 
 
-def _digest(raw: bytes) -> str:
+def config_digest(raw: bytes) -> str:
+    """The short sha256 by which the dispatcher names a config content."""
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+STATUS_ENV = "SPARE_CHANGE_DISPATCHER_STATUS"
+
+
+def dispatcher_status_path() -> Path | None:
+    """Where the dispatcher status file goes (env SPARE_CHANGE_DISPATCHER_STATUS),
+    or None to write none. compose.yaml points it into a directory that is
+    bind-mounted from the host, for host/statusline-recorder.sh."""
+    value = os.environ.get(STATUS_ENV, "")
+    return Path(value) if value else None
+
+
+def dispatcher_status(keeper: ConfigKeeper, now: float) -> dict:
+    """The dispatcher status file's contents. Nothing secret: whether the
+    config loads, the short sha256 of the bad content, since when the config
+    has been invalid, and when this was written (epoch seconds)."""
+    bad = keeper.error is not None
+    return {
+        "config_ok": not bad,
+        "error_hash": keeper.error["sha256"] if bad else None,
+        "since": clock.iso(keeper.invalid_since or keeper.error["since"]) if bad else None,
+        "updated_at": int(now),
+    }
 
 
 class ConfigKeeper:
@@ -471,16 +515,20 @@ class ConfigKeeper:
 
     load() returns the config from the file when it loads and validates.
     When it does not, and an earlier load did, load() returns that earlier
-    config: the dispatcher keeps running on it. The problem is reported once
-    per distinct file content (by its sha256; an unreadable file by its
-    message) until the file loads again: an `error` event with where=config
-    and an ERROR log line. When the file is valid again it is used, and a
-    config.reloaded event is emitted. With no earlier good config (startup)
-    load() raises ConfigError.
+    config: the dispatcher keeps running on it, and the loop passes
+    config_invalid to the tick (no START, a running agent is stopped). The
+    problem is reported once per distinct file content (by its sha256; an
+    unreadable file by its message) until the file loads again, and repeated
+    every HEARTBEAT_SECONDS while the file stays invalid: an `error` event
+    with where=config and an ERROR log line. When the file is valid again it
+    is used, and a config.reloaded event is emitted. With no earlier good
+    config (startup) load() raises ConfigError.
 
     The state is written to config_state_path() for `spare-change status`.
     It holds the config in use as data; config.toml holds no secrets (they
     come from the environment and podman secrets), and messages are redacted.
+    Every load() also writes the dispatcher status file
+    (dispatcher_status_path), when one is configured.
     """
 
     def __init__(
@@ -500,22 +548,33 @@ class ConfigKeeper:
         self.invalid_since: float | None = None
         # Problems reported since the last good load (sha256 keys).
         self.reported: set[str] = set()
+        # When the problem was last reported (first report or reminder).
+        self.reported_at: float | None = None
+        self._status_warned = False
+
+    @property
+    def invalid(self) -> bool:
+        """config.toml does not load or validate right now."""
+        return self.error is not None
 
     def load(self, now: float) -> Config:
         digest = None
         try:
-            where, raw = read_config_bytes(self.path)
-            digest = _digest(raw)
-            cfg = config_from_bytes(raw, where, self.env)
-        except ConfigError as exc:
-            message = one_line(str(exc))
-            key = digest or _digest(message.encode())
-            self._invalid(message, key, now)
-            if self.good is None:
-                raise
-            return self.good
-        self._valid(cfg, digest, now)
-        return cfg
+            try:
+                where, raw = read_config_bytes(self.path)
+                digest = config_digest(raw)
+                cfg = config_from_bytes(raw, where, self.env)
+            except ConfigError as exc:
+                message = one_line(str(exc))
+                key = digest or config_digest(message.encode())
+                self._invalid(message, key, now)
+                if self.good is None:
+                    raise
+                return self.good
+            self._valid(cfg, digest, now)
+            return cfg
+        finally:
+            self.write_status(now)
 
     def _valid(self, cfg: Config, digest: str, now: float) -> None:
         recovered = self.error
@@ -538,24 +597,36 @@ class ConfigKeeper:
             )
             self.invalid_since = None
             self.reported.clear()
+            self.reported_at = None
         if changed:
             self.save()
 
     def _invalid(self, message: str, key: str, now: float) -> None:
-        if self.error is not None and self.error["sha256"] == key:
-            return
-        self.error = {"message": message, "sha256": key, "since": now}
-        if self.invalid_since is None:
-            self.invalid_since = now
-        if key in self.reported:
-            self.save()  # status shows the current problem; no new event
-            return
-        self.reported.add(key)
+        if self.error is None or self.error["sha256"] != key:
+            self.error = {"message": message, "sha256": key, "since": now}
+            if self.invalid_since is None:
+                self.invalid_since = now
+            self.save()  # status shows the current problem
+        if key not in self.reported:
+            self.reported.add(key)
+            self._report(now, reminder=False)
+        elif self.reported_at is None or now - self.reported_at >= HEARTBEAT_SECONDS:
+            self._report(now, reminder=True)
+
+    def _report(self, now: float, reminder: bool) -> None:
+        """The error event and ERROR log line for the current problem."""
+        self.reported_at = now
+        message, key = self.error["message"], self.error["sha256"]
+        since = clock.iso(self.invalid_since or self.error["since"])
         if self.good is not None:
-            using = f"keeping the last good config (loaded at {clock.iso(self.loaded_at)})"
+            using = (
+                f"keeping the last good config (loaded at {clock.iso(self.loaded_at)});"
+                " the agent is not started, and a running one is stopped, until config.toml loads"
+            )
         else:
             using = "no good config loaded yet"
-        log("ERROR", f"{message} ({using})", now, self.out)
+        prefix = f"config still invalid since {since}: " if reminder else ""
+        log("ERROR", f"{prefix}{message} ({using})", now, self.out)
         events.emit(
             "error",
             {
@@ -563,11 +634,12 @@ class ConfigKeeper:
                 "message": message,
                 "sha256": key,
                 "using_config_loaded_at": clock.iso(self.loaded_at) if self.good else None,
+                "invalid_since": since,
+                "reminder": reminder,
             },
             source="dispatcher",
             ts=now,
         )
-        self.save()
 
     def save(self) -> None:
         data = {
@@ -580,6 +652,20 @@ class ConfigKeeper:
         }
         with contextlib.suppress(OSError):
             paths.write_json(config_state_path(), data)
+
+    def write_status(self, now: float) -> None:
+        """Write the dispatcher status file (mode 0644, so the host user can
+        read it whatever uid the container maps to). A failure is logged
+        once and otherwise ignored."""
+        path = dispatcher_status_path()
+        if path is None:
+            return
+        try:
+            paths.write_json(path, dispatcher_status(self, now), mode=0o644)
+        except OSError as exc:
+            if not self._status_warned:
+                self._status_warned = True
+                log("WARN", f"cannot write {path}: {exc.strerror or exc}", now, self.out)
 
 
 # --- sleep and fail-safe after a failed tick (issue #16) ---------------------------
@@ -597,6 +683,9 @@ class LoopState:
     failures: int = 0
     # The last_reset before which failsafe_stop last stopped the agent.
     failsafe_reset: float | None = None
+    # The invalid_since of the config problem for which config_invalid_stop
+    # last tried to stop an agent whose state could not be read.
+    config_stop_since: float | None = None
 
 
 def error_backoff(cfg: Config, failures: int) -> float:
@@ -662,6 +751,36 @@ def failsafe_stop(
     left = loop.last_reset - now
     if not 0 < left <= cfg.dispatcher.interval_seconds + cfg.budget.reset_margin_seconds:
         return "none"
+    reasons = ["reset_imminent", "tick_error" if not res.ok else "nodata"]
+    result = _stop_unseen(
+        cfg,
+        runner,
+        now,
+        reasons,
+        f"fail-safe stop: 5h reset in {left:.0f}s",
+        loop.failsafe_reset == loop.last_reset,
+        out,
+        guard_critical,
+    )
+    if result == "stopped":
+        loop.failsafe_reset = loop.last_reset
+    return result
+
+
+def _stop_unseen(
+    cfg: Config,
+    runner: AgentRunner,
+    now: float,
+    reasons: list[str],
+    what: str,
+    unknown_done: bool,
+    out: TextIO,
+    guard_critical,
+) -> str:
+    """Stop the agent after a tick that reached no decision, if it is
+    running or its state cannot be read (unless unknown_done: a stop for an
+    unreadable state was already made). Returns none, stopped, dry_run or
+    failed."""
     name = cfg.dispatcher.agent_name
     try:
         state: str | None = runner.state(name)
@@ -669,11 +788,10 @@ def failsafe_stop(
         state = None  # unknown: may be running
     if state is not None and state not in RUNNING_STATES:
         return "none"
-    if state is None and loop.failsafe_reset == loop.last_reset:
-        return "none"  # stopped for this reset already; nothing has started it since
-    reasons = ["reset_imminent", "tick_error" if not res.ok else "nodata"]
+    if state is None and unknown_done:
+        return "none"  # stopped already; nothing has started it since
     shown = state or "unknown"
-    what = f"fail-safe stop: 5h reset in {left:.0f}s, agent state {shown}"
+    what = f"{what}, agent state {shown}"
     if cfg.dispatcher.dry_run:
         log("WARN", f"{what} (dry_run: not stopped)", now, out)
         return "dry_run"
@@ -687,7 +805,6 @@ def failsafe_stop(
     finally:
         if guard_critical:
             guard_critical(False)
-    loop.failsafe_reset = loop.last_reset
     RunState().stopped(now, Decision(STOP, reasons), None)
     log("WARN", f"{what}: stopped", now, out)
     events.emit(
@@ -697,6 +814,40 @@ def failsafe_stop(
         ts=now,
     )
     return "stopped"
+
+
+def config_invalid_stop(
+    cfg: Config,
+    runner: AgentRunner,
+    res: TickResult,
+    now: float,
+    loop: LoopState,
+    invalid_since: float | None,
+    out: TextIO | None = None,
+    guard_critical=None,
+) -> str:
+    """While config.toml is invalid, after a tick that reached no decision
+    (an error, or NODATA): stop an agent that is or may be running. A tick
+    that decides stops it itself (decide.apply_config_invalid); this covers
+    the ticks that cannot. An unreadable state triggers one stop per invalid
+    period. Returns none, stopped, dry_run or failed."""
+    out = out or sys.stdout
+    if res.ok and res.decision != NODATA:
+        return "none"
+    reasons = [CONFIG_INVALID, "tick_error" if not res.ok else "nodata"]
+    result = _stop_unseen(
+        cfg,
+        runner,
+        now,
+        reasons,
+        "fail-safe stop: config.toml is invalid",
+        loop.config_stop_since == invalid_since,
+        out,
+        guard_critical,
+    )
+    if result == "stopped":
+        loop.config_stop_since = invalid_since
+    return result
 
 
 class Loop:
@@ -727,6 +878,7 @@ class Loop:
         """Run the tick at `now`; return the seconds to sleep before the next."""
         out = self.out or sys.stdout
         cfg = self.keeper.load(now)
+        invalid = bool(getattr(self.keeper, "invalid", False))
         runner = self.runner or build_runner(cfg, Mngr())
         try:
             res = tick(
@@ -736,6 +888,7 @@ class Loop:
                 runner=runner,
                 sources=self.sources(now) if self.sources else None,
                 guard_critical=self.guard_critical,
+                config_invalid=invalid,
             )
         except _Shutdown:
             raise
@@ -744,7 +897,18 @@ class Loop:
         self.last = res
         sleep = plan_sleep(cfg, res, now, self.state)
         try:
-            failsafe_stop(cfg, runner, res, now, self.state, out, self.guard_critical)
+            done = failsafe_stop(cfg, runner, res, now, self.state, out, self.guard_critical)
+            if invalid and done != "stopped":
+                config_invalid_stop(
+                    cfg,
+                    runner,
+                    res,
+                    now,
+                    self.state,
+                    getattr(self.keeper, "invalid_since", None),
+                    out,
+                    self.guard_critical,
+                )
         except _Shutdown:
             raise
         except Exception as exc:

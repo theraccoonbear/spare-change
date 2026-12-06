@@ -37,6 +37,16 @@ error ticks, where no rule can be applied, and:
     g  no agent is seen running at a tick at or after the last 5h reset the
        dispatcher knew of before that tick, whoever started the run (the
        fail-safe stop, dispatcher.failsafe_stop)
+
+A third sweep (test_sweep_with_invalid_config) marks config.toml invalid
+for alternating 40-minute spans (the stand-in keeper's `invalid`), with and
+without tick errors. Invariants a, b, e and f hold as they are; c is skipped
+on invalid ticks, and:
+
+    h  no START (no action=start, no agent started) at a tick while the
+       config is invalid
+    i  an agent running at an invalid tick is not running after it (the
+       tick stops it, or config_invalid_stop does when the tick fails)
 """
 
 from __future__ import annotations
@@ -137,7 +147,11 @@ class Source:
 
 
 class FixedConfig:
-    """A ConfigKeeper stand-in: always the same config."""
+    """A ConfigKeeper stand-in: always the same config. The sweep sets
+    `invalid` (and invalid_since) to play a config.toml that does not load."""
+
+    invalid = False
+    invalid_since: float | None = None
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -174,7 +188,16 @@ def reference_start(t: float, rd: Reading, cfg, cap_reset: float | None) -> bool
 
 
 def run_scenario(
-    home: Path, date, prior, crossed, max_run, interval, stale, open_hours, tick_errors=None
+    home: Path,
+    date,
+    prior,
+    crossed,
+    max_run,
+    interval,
+    stale,
+    open_hours,
+    tick_errors=None,
+    invalid_config=False,
 ):
     os.environ["SPARE_CHANGE_HOME"] = str(home)
     cfg = parse_config(
@@ -207,7 +230,8 @@ def run_scenario(
     agent = Agent(True)
     source = Source(rd)
     out = io.StringIO()
-    loop = dispatcher.Loop(FixedConfig(cfg), runner=agent, sources=lambda _now: [source], out=out)
+    keeper = FixedConfig(cfg)
+    loop = dispatcher.Loop(keeper, runner=agent, sources=lambda _now: [source], out=out)
     runs: dict[float, float | None] = {}  # start -> known reset at start (dispatcher starts)
     cap_resets: dict[float, float] = {started: world.reset_of_run(started)}
     run_start = started  # start of the run in progress, as the simulation saw it
@@ -233,11 +257,23 @@ def run_scenario(
         source.reading = rd
         source.fail = fail and tick_errors == "usage"
         agent.fail_state = fail and tick_errors == "state"
-        expect_start = not fail and not agent.running and reference_start(t, rd, cfg, cap_reset)
+        invalid = invalid_config and config_invalid_at(t, r0)
+        if invalid and not keeper.invalid:
+            keeper.invalid_since = t
+        keeper.invalid = invalid
+        blocked = fail or invalid or agent.running
+        expect_start = not blocked and reference_start(t, rd, cfg, cap_reset)
         known_reset = loop.state.last_reset  # as known before this tick
         agent.clock = t
+        n_calls = len(agent.calls)
         sleep = loop.step(t)
         res = loop.last
+        if invalid:  # h, i
+            here = stamp_of(date, t, r0, res)
+            if " action=start " in res.line or ("start", t) in agent.calls[n_calls:]:
+                problems.append(f"h: START while the config is invalid: {here}")
+            if agent.running:
+                problems.append(f"i: running after an invalid tick: {here}")
         assert res.ok or fail, res.line
         lines.append(res.line)
         reasons = res.line.split(" reasons=", 1)[1].split(" ", 1)[0].split(",") if res.ok else []
@@ -288,6 +324,18 @@ def run_scenario(
     if tick_errors is not None:
         return problems, lines, events, failsafe
     return problems, lines, events, live
+
+
+def stamp_of(date, t, r0, res) -> str:
+    return f"{date} t={t - r0:+.0f}s {res.line}"
+
+
+INVALID_SPAN = 2400
+
+
+def config_invalid_at(t: float, r0: float) -> bool:
+    """The sweep's config.toml is invalid in every other INVALID_SPAN."""
+    return int((t - r0) // INVALID_SPAN) % 2 == 1
 
 
 def tick_fails(k: int, t: float, world: World) -> bool:
@@ -356,6 +404,38 @@ def test_sweep_with_tick_errors(tmp_path, monkeypatch):
     # The errors hit running agents before resets.
     assert failed > ticks // 4
     assert failsafe > len(ERROR_GRID) // 2
+
+
+INVALID_GRID = list(
+    itertools.product(
+        DATES, PRIOR_OFFSETS, [False], [30], INTERVALS, STALE, OPEN_HOURS, [None, "usage", "state"]
+    )
+)
+
+
+def test_sweep_with_invalid_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPARE_CHANGE_HOME", str(tmp_path / "unused"))
+    failures: list[str] = []
+    ticks = starts = invalid_stops = 0
+    for i, params in enumerate(INVALID_GRID):
+        problems, lines, events, _n = run_scenario(tmp_path / f"c{i}", *params, invalid_config=True)
+        failures += [f"{params}: {p}" for p in problems[:3]]
+        ticks += len(lines)
+        starts += sum(" action=start " in line for line in lines)
+        invalid_stops += events.count('"config_invalid"')
+        if i % 15 == 0:  # f
+            again = run_scenario(tmp_path / f"cr{i}", *params, invalid_config=True)
+            if (again[1], again[2]) != (lines, events):
+                failures.append(f"{params}: f: second run differs")
+    print(
+        f"\n{len(INVALID_GRID)} scenarios, {ticks} ticks, {starts} starts,"
+        f" {invalid_stops} config_invalid stops"
+    )
+    assert not failures, "\n".join(failures[:40])
+    # Runs start in the valid spans (fewer than in the other sweeps: half
+    # the time no START is allowed) and are stopped in the invalid ones.
+    assert starts > len(INVALID_GRID) // 4
+    assert invalid_stops > len(INVALID_GRID) // 2
 
 
 def test_sweep_catches_the_legacy_cap(tmp_path, monkeypatch):

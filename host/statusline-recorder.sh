@@ -29,8 +29,19 @@
 # is executable, it is run the same way. Otherwise the model's display name is
 # printed (an empty output leaves the status line blank).
 #
+# Config warning: the dispatcher writes
+#
+#     $HOME/.local/state/spare-change/dispatcher/dispatcher-status.json
+#
+# as {"config_ok":<bool>,"error_hash":...,"since":...,"updated_at":<epoch>}
+# on every tick. When config_ok is false, the status line starts with
+# "⚠ spare-change config invalid", or with "⚠ spare-change config invalid
+# (stale)" when the file was last written more than 2 hours ago (the
+# dispatcher may be down). A missing, unreadable or malformed file, or a
+# valid config, adds nothing. The check is one jq call on a small file.
+#
 # Recording never fails the status line: every error there is ignored, and
-# without jq nothing is recorded.
+# without jq nothing is recorded and no warning is shown.
 
 payload=$(cat 2>/dev/null) || payload=""
 tmp=""
@@ -74,7 +85,23 @@ record() {
     return 0
 }
 
+# Prints the config warning (no newline), or nothing.
+config_warning() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local file="${HOME}/.local/state/spare-change/dispatcher/dispatcher-status.json"
+    [ -f "$file" ] || return 0
+    jq -j --argjson stale 7200 '
+        if type == "object" and .config_ok == false then
+            "⚠ spare-change config invalid"
+            + (if (.updated_at | type) == "number" and now - .updated_at <= $stale
+               then "" else " (stale)" end)
+            + " "
+        else empty end
+    ' "$file" 2>/dev/null || return 0
+}
+
 record >/dev/null 2>&1 || true
+config_warning 2>/dev/null || true
 
 next="${SPARE_CHANGE_STATUSLINE_NEXT:-}"
 next_file="${HOME}/.config/spare-change/statusline-next.sh"

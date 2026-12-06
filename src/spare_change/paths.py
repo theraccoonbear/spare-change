@@ -39,11 +39,14 @@ def read_json(path: Path, default):
         return default
 
 
-def write_json(path: Path, data) -> None:
-    """Atomic write: temp file in the same directory, then rename."""
+def write_json(path: Path, data, mode: int | None = None) -> None:
+    """Atomic write: temp file in the same directory, then rename. The file
+    is mode 0600 (mkstemp) unless `mode` is given."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
+        if mode is not None:
+            os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")

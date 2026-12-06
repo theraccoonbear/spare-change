@@ -17,6 +17,8 @@ services:
     environment:
       SPARE_CHANGE_CONFIG: /etc/spare-change/config.toml
       CLAUDE_CODE_OAUTH_TOKEN_FILE: /run/secrets/spare-change-claude-token
+      # Written every tick for host/statusline-recorder.sh (config_ok etc.).
+      SPARE_CHANGE_DISPATCHER_STATUS: /var/lib/spare-change/dispatcher/dispatcher-status.json
     secrets:
       - spare-change-claude-token
     restart: unless-stopped
@@ -27,6 +29,9 @@ services:
       - ./skills/spare-change-triage:/home/agent/.claude/skills/spare-change-triage:ro,z
       # Quota recorded by host/statusline-recorder.sh. `make up` creates the dir.
       - ${HOME}/.local/state/spare-change/host-usage:/var/lib/spare-change/host-usage:ro,z
+      # The dispatcher's status file, read by the recorder on the host. The
+      # only host dir the container writes to; `make up` creates it.
+      - ${HOME}/.local/state/spare-change/dispatcher:/var/lib/spare-change/dispatcher:rw,z
 
   broker:
     build:

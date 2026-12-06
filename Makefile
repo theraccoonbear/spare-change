@@ -11,9 +11,14 @@ SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh
 	scripts/gitleaks.sh scripts/pre-commit.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR := $(HOME)/.local/state/spare-change/host-usage
+# Written by the dispatcher (dispatcher-status.json), read by the recorder.
+DISPATCHER_DIR := $(HOME)/.local/state/spare-change/dispatcher
+# The runtime image, for check-config.
+IMAGE := localhost/spare-change:latest
+CONFIG ?= config.toml
 
 .DEFAULT_GOAL := help
-.PHONY: help setup host-dir build up down restart logs status tick config shell \
+.PHONY: help setup host-dir build up down restart logs status tick config check-config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post \
 	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
 	hooks leaks
@@ -40,8 +45,12 @@ setup: host-dir ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env
 	$(COMPOSE) build
 
-host-dir: ## Create the host usage dir that compose mounts read-only
-	@mkdir -p $(HOST_USAGE_DIR)
+# DISPATCHER_DIR is mode 0777: rootless podman maps the container user to a
+# subordinate uid, which cannot write a dir owned by the host user. It holds
+# only the status file; keep ~/.local/state private (mode 700).
+host-dir: ## Create the host dirs compose mounts (host usage read-only, dispatcher status rw)
+	@mkdir -p $(HOST_USAGE_DIR) $(DISPATCHER_DIR)
+	@chmod 0777 $(DISPATCHER_DIR)
 
 build: ## Build the image
 	$(COMPOSE) build
@@ -68,6 +77,10 @@ tick: ## Run one dispatcher tick now (honours dry_run)
 
 config: ## Validate config.toml inside the container and print it
 	$(EXEC) spare-change config
+
+check-config: ## Validate a config file in the image, no service needed: make check-config [CONFIG=path]
+	$(CONTAINER) run --rm -i --network=none --entrypoint spare-change $(IMAGE) \
+		config --check - < $(CONFIG)
 
 shell: ## Open a login shell in the running container (guard wrappers on PATH)
 	$(COMPOSE) exec $(SVC) bash -l

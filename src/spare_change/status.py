@@ -7,8 +7,14 @@ from typing import TextIO
 
 from spare_change import client, clock, events, paths, tasks
 from spare_change.config import Config, config_path
-from spare_change.decide import decide, decide_schedule_only
-from spare_change.dispatcher import RunState, plan_action, read_config_state, secret_state
+from spare_change.decide import apply_config_invalid, decide, decide_schedule_only
+from spare_change.dispatcher import (
+    RUNNING_STATES,
+    RunState,
+    plan_action,
+    read_config_state,
+    secret_state,
+)
 from spare_change.errors import HarnessError
 from spare_change.mngr import Mngr, MngrError
 from spare_change.quota import QuotaSource, schedule_only
@@ -170,6 +176,9 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
         dec = decide_schedule_only(cfg, now, run.info(state))
     else:
         dec = decide(reading, cfg, now, run.info(state))
+    if config_invalid:
+        # As the dispatcher decides while the file is invalid.
+        dec = apply_config_invalid(dec, state in RUNNING_STATES)
     m = dec.metrics
     w(f"decision: {dec.decision}  action: {plan_action(dec.decision, state)}")
     w(f"  (dry_run={str(d.dry_run).lower()})\n")
