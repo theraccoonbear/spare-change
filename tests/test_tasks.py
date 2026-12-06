@@ -7,7 +7,7 @@ import pytest
 
 from spare_change import tasks
 from spare_change.config import parse_config
-from spare_change.guard import REAL
+from spare_change.guard import REAL, TRIAGE_MARKER
 
 # Broker, guard and task code stamps events and dates with the entry-point
 # clock (spare_change.clock.now); a fixed time is injected for every test.
@@ -42,6 +42,39 @@ class FakeGh:
         if repo in self.fail:
             return subprocess.CompletedProcess(argv, 4, "", "gh: To use GitHub CLI, set GH_TOKEN")
         return subprocess.CompletedProcess(argv, 0, json.dumps(self.issues.get(repo, [])), "")
+
+
+# The sections of a grooming comment that passes tasks.comment_problems().
+GROOMED_SECTIONS = """\
+**Problem:** the parser drops trailing whitespace.
+
+**Acceptance criteria:**
+- [ ] `parse("a ")` keeps the space.
+
+**Proposed solution:** keep the whitespace in `src/parse.py:tokenize`.
+
+**Plan:**
+1. Change `tokenize` and add a test.
+
+**Test plan:** a case in tests/test_parse.py; `make test`.
+
+**Decisions made** (reply "yes" to accept all, or override by number):
+1. Decided: **keep the space**, because the README documents it.
+
+**Size / risk / dependencies:** S / low / none.
+
+**Ready for agent:** yes.
+
+**Open questions:** None.
+"""
+GROOMED = f"{TRIAGE_MARKER}\n\N{ROBOT FACE} **Automated grooming**\n\n{GROOMED_SECTIONS}"
+
+
+def write_comment(repo="o/c", number=1, body=GROOMED):
+    path = tasks.comment_path(repo, number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    return path
 
 
 def write_report(tmp_path, name="r.md", sections=tasks.REPORT_SECTIONS):
@@ -217,6 +250,7 @@ def test_payload_says_whether_to_comment():
 def test_done_with_comment_records_and_emits(tmp_path, events_lines):
     gh = FakeGhView({"o/c": [issue(1)]})
     tasks.next_task(CCFG, gh)
+    write_comment()
     url = "https://github.com/o/c/issues/1#issuecomment-99"
     rec = tasks.mark_done(
         CCFG,
@@ -248,6 +282,7 @@ def test_done_with_comment_records_and_emits(tmp_path, events_lines):
 def test_own_comment_does_not_cause_retriage(tmp_path):
     gh = FakeGhView({"o/c": [issue(1)]})
     tasks.next_task(CCFG, gh)
+    write_comment()
     url = "https://github.com/o/c/issues/1#issuecomment-99"
     tasks.mark_done(CCFG, "o/c", 1, str(write_report(tmp_path)), comment_url=url, runner=gh)
     gh.issues["o/c"] = [issue(1, updated="2026-12-06T00:00:00Z")]
@@ -259,6 +294,7 @@ def test_own_comment_does_not_cause_retriage(tmp_path):
 def test_done_updated_comment_and_close(tmp_path, events_lines):
     gh = FakeGhView({"o/c": [issue(1)]})
     tasks.next_task(CCFG, gh)
+    write_comment()
     url = "https://github.com/O/C/issues/1#issuecomment-5"
     rec = tasks.mark_done(
         CCFG,
@@ -312,7 +348,8 @@ def test_done_rejects_writes_in_triage_mode(tmp_path):
 def test_comment_template_has_marker():
     text = tasks.render_comment_template()
     assert text.startswith("<!-- spare-change:triage v1 -->\n")
-    assert "Automated triage" in text
+    assert "Automated grooming" in text
+    assert "Automated triage" not in text
 
 
 def test_reports_list_skips_comment_drafts(tmp_path):
@@ -328,6 +365,7 @@ def test_cli_done_with_comment(make_config, run_cli, monkeypatch, tmp_path):
     gh = FakeGhView({"o/c": [issue(7)]})
     monkeypatch.setattr(tasks, "default_runner", gh)
     run_cli("task", "next")
+    write_comment("o/c", 7)
     url = "https://github.com/o/c/issues/7#issuecomment-3"
     rc, out, err = run_cli(
         "task",

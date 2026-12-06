@@ -486,20 +486,39 @@ Selection is deterministic Python; the agent only executes:
   the issue look changed. A human comment between pick and done is then
   missed until the next change.
 
-All open issues are triaged, not only labeled ones. Reports go to
-`~/.spare-change/triage/<owner>__<repo>/<number>.md` on the volume and list:
-summary, type, affected area, reproducibility, suggested labels (from the
-repo's own scheme), size, risk, whether it is a good `agent-ok` candidate,
-open questions for the owner, and a suggested next step. `make triage-report`
-lists them.
+All open issues are triaged, not only labeled ones. Triage here means
+grooming: each issue should end up a ready-to-work ticket that the owner can
+approve with one "yes", with fewer open questions than it started with. The
+agent settles questions from the code and tests, `git log` and `git blame`,
+related issues and PRs, the owner's earlier comments, and the repo's
+conventions, and records each one as a numbered decision with its rationale.
+At most 2 open questions may remain, only for owner preferences the evidence
+cannot settle, and each carries a recommended answer.
 
-In comment mode the agent also posts a short triage comment on the issue,
+Reports go to `~/.spare-change/triage/<owner>__<repo>/<number>.md` on the
+volume and hold the full working (`templates/triage-report.md`): problem,
+type, affected area, reproducibility, evidence consulted, suggested labels
+(from the repo's own scheme), acceptance criteria, proposed solution,
+alternatives rejected, plan, test plan, decisions made, size, risk and
+dependencies, whether it is ready for an agent, open questions, what was not
+verified, and a suggested next step. `make triage-report` lists them.
+
+The comment (`templates/triage-comment.md`) is the short form: Problem,
+Acceptance criteria (a checklist), Proposed solution, Plan, Test plan,
+Decisions made, Size / risk / dependencies, Ready for agent and Open
+questions, then the approval line: reply "yes" (or override decisions by
+number) and add the opt-in label. Only the owner adds that label. `task
+done` and `spare-change task check-comment` refuse a draft that lacks a
+section, has no checklist, or has more than 2 open questions or one without
+a recommended answer.
+
+In comment mode the agent also posts the grooming comment on the issue,
 starting with the hidden marker `<!-- spare-change:triage v1 -->` and then
 the visible bot tag (see "Bot tag and attribution label"). There is at most
 one per issue: on re-triage the agent finds its earlier comment by the marker
 and edits it in place. It applies suggested labels that already exist in the
-repo and never creates labels; a missing label goes under "Open questions for
-the owner" in the report. The comment draft is kept next to the report as
+repo and never creates labels; a missing label is noted in the report's
+"Suggested labels" section. The comment draft is kept next to the report as
 `<number>.comment.md`.
 
 ### Held runs (one issue, writes held for review)
@@ -556,17 +575,45 @@ Suggested labels already on the issue are skipped and recorded as
 `held`. There is no per-repo or post-all mode; to post every held draft of
 a repo, call it once per held issue.
 
+### Re-triage
+
+`task next` skips an issue once it is done or held, until its `updatedAt`
+changes. To groom issues again (for example after the comment format
+changed), the owner runs:
+
+```
+make retriage REPO=theraccoonbear/exprforge            # every done or held issue
+make retriage REPO=theraccoonbear/exprforge ISSUES="8 9"
+```
+
+That runs `spare-change task retriage --repo R [--issue N ...]` in the broker
+container (the owner path, like `task post`; it touches only local state and
+makes no GitHub calls). Each done or held issue gets status `pending`, so
+`task next` picks it again. The earlier record is appended to the issue's
+`history` list in `tasks.json`, and its report and comment draft move to
+`triage/<owner>__<repo>/history/<number>-<time>.md` and
+`.comment.md`. Issues never triaged, already pending, or currently being
+worked on are skipped and listed. It emits `task.retriage`.
+
+A re-triaged issue that already has a posted comment keeps it: the next post
+edits that comment in place, whether the agent posts in comment mode (it
+looks for the marker first) or the owner runs `make post` for a held draft
+(`task post` finds the marked comment by the token user and PATCHes it).
+`task done` keeps the earlier comment URL as `previous_comment_url`.
+
 ### Bot tag and attribution label
 
-Every posted triage comment says, as its first visible line (right after the
-hidden marker):
+Every posted grooming comment says, as its first visible line (right after
+the hidden marker):
 
-> 🤖 **Automated triage** by the repo owner's Spare Change agent. The owner reviews it; it may be wrong.
+> 🤖 **Automated grooming** by the repo owner's Spare Change agent. The owner reviews it; it may be wrong.
 
 This is the first line of `templates/triage-comment.md`, so new drafts carry
-it. Drafts written before it (with the old two-line header, starting
-`**Automated triage** by the repo owner's ...`) are fixed at post time:
-`task post` replaces the old header with the tag (whatever its line
+it. The marker keeps its `triage` name so later runs still find and update
+earlier comments. Drafts written before the tag changed (with
+`🤖 **Automated triage** by the repo owner's ...`, or the older two-line
+header without the robot face) are fixed at post time:
+`task post` replaces an old header with the tag (whatever its line
 wrapping), keeps a draft that already has the tag as it is, and puts the tag
 in front of the first visible line of a draft that has neither. The draft
 file is not changed; a changed body is posted from a private temporary copy.
@@ -624,6 +671,8 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make agent-held NAME=N ISSUE=OWNER/REPO#N` | a held one-issue run (see "Held runs"); `scripts/agent-create.sh` also takes `--model M` |
 | `make agent-revoke NAME=N`, `make broker-list` | revoke an agent's capability; list registered identities (never the capabilities) |
 | `make post REPO=R ISSUE=N` | `spare-change task post` in the broker container: the owner posts a held draft and its existing suggested labels |
+| `make retriage REPO=R [ISSUES="N M"]` | `spare-change task retriage` in the broker container: the owner queues groomed issues again (see "Re-triage") |
+| (none) | `spare-change task check-comment [--path P]`: check a comment draft's sections and open questions (the agent's self-check; `task done` runs it too) |
 | `make broker-logs` | follow the broker's log (one line per gh decision) |
 | `make seed`, `attach` | `spare-change agent seed`, `attach` |
 | `make triage-report` | `spare-change task reports` |
