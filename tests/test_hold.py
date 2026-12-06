@@ -218,8 +218,21 @@ def test_create_validates_one_issue(make_config, run_cli, monkeypatch, mngr_reco
 # --- task post ------------------------------------------------------------------------
 
 
+# The jq filter `task post` uses to find its earlier marked comment.
+EARLIER_JQ = (
+    '.[] | select(.body | contains("<!-- spare-change:triage v"))'
+    " | {id, html_url, login: .user.login}"
+)
+
+
 class FakePostGh:
-    """Answers every gh call that `task post` and the guard make."""
+    """Answers every gh call that `task post` and the guard make.
+
+    Each call must match one of the exact argv shapes below (flag names,
+    their case and order, and the values); anything else fails the test, so
+    a wrong or misspelled flag cannot pass unnoticed. `fail` maps a call kind
+    (see _kind) to (exit code, stdout, stderr).
+    """
 
     def __init__(
         self,
@@ -229,6 +242,10 @@ class FakePostGh:
         url=True,
         on_issue=(),
         create_fails=False,
+        repo="o/c",
+        number=2,
+        fail=None,
+        earlier_out=None,
     ):
         self.earlier = earlier
         self.labels = list(labels)
@@ -237,53 +254,88 @@ class FakePostGh:
         self.on_issue = list(on_issue)
         self.login = login
         self.url = url
+        self.repo, self.number = repo, number
+        self.fail = fail or {}
+        self.earlier_out = earlier_out
         self.calls: list[list[str]] = []
+
+    def _kind(self, a: list[str]) -> str:
+        r, n = self.repo, str(self.number)
+        cid = str((self.earlier or {}).get("id", 7))
+        exact = {
+            ("api", "user", "--jq", ".login"): "login",
+            ("api", f"repos/{r}/issues/{n}/comments", "--paginate", "--jq", EARLIER_JQ): "earlier",
+            ("api", f"repos/{r}/issues/{n}"): "is_issue",
+            ("api", f"repos/{r}/issues/comments/{cid}"): "comment_lookup",
+            ("label", "list", "-R", r, "--limit", "500", "--json", "name"): "label list",
+            ("issue", "view", n, "-R", r, "--json", "labels"): "issue labels",
+            ("issue", "view", n, "-R", r, "--json", "updatedAt"): "updated_at",
+            (
+                "label", "create", "spare-change", "-R", r, "--color", "ededed",
+                "--description", "Triaged by the Spare Change agent",
+            ): "label create",
+        }  # fmt: skip
+        if tuple(a) in exact:
+            return exact[tuple(a)]
+        if len(a) == 7 and a[:6] == ["issue", "comment", n, "-R", r, "--body-file"]:
+            return "issue comment"
+        if len(a) == 7 and a[:6] == ["issue", "edit", n, "-R", r, "--add-label"]:
+            return "issue edit"
+        patch = ["api", "-X", "PATCH", f"repos/{r}/issues/comments/{cid}", "-F"]
+        tail = ["--jq", ".html_url"]
+        if len(a) == 8 and a[:5] == patch and a[5].startswith("body=@") and a[6:] == tail:
+            return "patch"
+        raise AssertionError(f"unexpected gh call {a}")
 
     def __call__(self, argv):
         assert argv[0] == REAL["gh"]
         a = argv[1:]
         self.calls.append(a)
-        out = ""
+        kind = self._kind(a)
+        if kind in self.fail:
+            rc, out, err = self.fail[kind]
+            return subprocess.CompletedProcess(argv, rc, out, err)
         # Keep what each comment write would post (the file may be temporary).
-        for i, tok in enumerate(a):
-            if tok == "--body-file":
-                self.bodies.append(Path(a[i + 1]).read_text(encoding="utf-8"))
-            elif tok.startswith("body=@"):
-                self.bodies.append(Path(tok[6:]).read_text(encoding="utf-8"))
-        if a[:2] == ["api", "user"]:
+        if kind == "issue comment":
+            self.bodies.append(Path(a[6]).read_text(encoding="utf-8"))
+        elif kind == "patch":
+            self.bodies.append(Path(a[5][len("body=@") :]).read_text(encoding="utf-8"))
+        r, n = self.repo, self.number
+        out = ""
+        if kind == "login":
             out = self.login + "\n"
-        elif a[0] == "api" and a[1].endswith("/comments") and "--paginate" in a:
-            items = [self.earlier] if self.earlier else []
-            out = "".join(json.dumps(i) + "\n" for i in items)
-        elif a[0] == "api" and "/issues/comments/" in a[-1]:
-            # guard's own_triage_comment lookup
+        elif kind == "earlier":
+            if self.earlier_out is not None:
+                out = self.earlier_out
+            else:
+                items = [self.earlier] if self.earlier else []
+                out = "".join(json.dumps(i) + "\n" for i in items)
+        elif kind == "comment_lookup":
             out = json.dumps(
                 {
                     "user": {"login": self.login},
                     "body": TRIAGE_MARKER,
-                    "html_url": "https://github.com/o/c/issues/2#issuecomment-7",
+                    "html_url": f"https://github.com/{r}/issues/{n}#issuecomment-7",
                 }
             )
-        elif a[0] == "api" and a[1] == "-X" and a[2] == "PATCH":
-            out = "https://github.com/o/c/issues/2#issuecomment-7\n"
-        elif a[0] == "api" and a[1].startswith("repos/o/c/issues/"):
-            out = json.dumps({"number": 2})
-        elif a[:2] == ["issue", "comment"]:
-            out = "https://github.com/o/c/issues/2#issuecomment-99\n" if self.url else ""
-        elif a[:2] == ["label", "create"]:
+        elif kind == "patch":
+            out = f"https://github.com/{r}/issues/{n}#issuecomment-7\n"
+        elif kind == "is_issue":
+            out = json.dumps({"number": n})
+        elif kind == "issue comment":
+            out = f"https://github.com/{r}/issues/{n}#issuecomment-99\n" if self.url else ""
+        elif kind == "label create":
             if self.create_fails:
                 return subprocess.CompletedProcess(argv, 1, "", "HTTP 403\n")
             self.labels.append(a[2])
-        elif a[:2] == ["label", "list"]:
-            out = json.dumps([{"name": n} for n in self.labels])
-        elif a[:2] == ["issue", "edit"]:
-            out = "https://github.com/o/c/issues/2\n"
-        elif a[:2] == ["issue", "view"] and a[-1] == "labels":
-            out = json.dumps({"labels": [{"name": n} for n in self.on_issue]})
-        elif a[:2] == ["issue", "view"]:
+        elif kind == "label list":
+            out = json.dumps([{"name": x} for x in self.labels])
+        elif kind == "issue edit":
+            out = f"https://github.com/{r}/issues/{n}\n"
+        elif kind == "issue labels":
+            out = json.dumps({"labels": [{"name": x} for x in self.on_issue]})
+        elif kind == "updated_at":
             out = json.dumps({"updatedAt": "2026-12-06T00:00:00Z"})
-        else:
-            raise AssertionError(f"unexpected gh call {a}")
         return subprocess.CompletedProcess(argv, 0, out, "")
 
     def writes(self):
@@ -431,6 +483,143 @@ def test_post_without_url_records_comment(tmp_path):
 def test_post_triage_repo_refused(tmp_path):
     with pytest.raises(post.PostError, match="posting needs comment"):
         post.post(CFG, "o/t", 5, runner=FakePostGh(), env={})
+
+
+def test_fake_post_gh_rejects_unknown_flags():
+    """The fake fails on any argv it does not know, including flag case."""
+    gh = FakePostGh()
+    for bad in (
+        ["label", "list", "-r", "o/c", "--limit", "500", "--json", "name"],
+        ["issue", "view", "2", "-R", "o/c", "--JSON", "labels"],
+        ["api", "user", "--JQ", ".login"],
+        ["issue", "comment", "2", "-R", "o/c", "--body", "x"],
+    ):
+        with pytest.raises(AssertionError, match="unexpected gh call"):
+            gh([REAL["gh"], *bad])
+
+
+def test_post_repo_not_in_config():
+    gh = FakePostGh()
+    with pytest.raises(post.PostError) as exc:
+        post.post(CFG, "o/nope", 2, runner=gh, env={})
+    assert str(exc.value) == "repo o/nope is not in the config"
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize("status", [None, "done", "pending"])
+def test_post_needs_a_held_draft(tmp_path, status):
+    if status:
+        held(tmp_path, suggested=())
+        store, data = tasks.Store.load()
+        data["issues"]["o/c#2"]["status"] = status
+        store.save(data)
+    gh = FakePostGh()
+    with pytest.raises(post.PostError) as exc:
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert str(exc.value) == f"o/c#2 has no held draft (status: {status or 'none'})"
+    assert gh.calls == []
+
+
+def test_post_draft_missing(tmp_path):
+    held(tmp_path, suggested=())
+    draft = tasks.comment_path("o/c", 2)
+    draft.unlink()
+    gh = FakePostGh()
+    with pytest.raises(post.PostError) as exc:
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert str(exc.value) == f"comment draft {draft} is missing"
+    assert gh.calls == []
+    assert tasks.Store.load()[1]["issues"]["o/c#2"]["status"] == "held"
+
+
+def test_post_draft_without_marker(tmp_path):
+    held(tmp_path, suggested=())
+    draft = write_draft(body=f"{post.BOT_TAG}\n\n{REST}")
+    gh = FakePostGh()
+    with pytest.raises(post.PostError) as exc:
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert str(exc.value) == f"comment draft {draft} lacks the triage marker"
+    assert gh.calls == []
+
+
+def test_post_draft_from_recorded_comment_path(tmp_path):
+    """The draft is read from the path recorded at `task done`, not recomputed."""
+    held(tmp_path, suggested=())
+    store, data = tasks.Store.load()
+    moved = tmp_path / "elsewhere.md"
+    moved.write_text(TAGGED)
+    data["issues"]["o/c#2"]["comment_path"] = str(moved)
+    store.save(data)
+    tasks.comment_path("o/c", 2).unlink()
+    gh = FakePostGh()
+    assert post.post(CFG, "o/c", 2, runner=gh, env={})["action"] == "created"
+    assert gh.bodies == [TAGGED]
+
+
+def test_post_empty_login(tmp_path):
+    held(tmp_path, suggested=())
+    gh = FakePostGh(login="")
+    with pytest.raises(post.PostError) as exc:
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert str(exc.value) == "cannot read the token user's login"
+    assert gh.writes() == []
+    assert tasks.Store.load()[1]["issues"]["o/c#2"]["status"] == "held"
+
+
+@pytest.mark.parametrize(
+    "kind,result,message",
+    [
+        ("login", (1, "", "HTTP 401\nbad login"), "gh api user failed: HTTP 401 bad login"),
+        ("issue comment", (1, "partial out", ""), "gh issue comment failed: partial out"),
+        ("issue comment", (2, "", ""), "gh issue comment failed: "),
+        ("earlier", (1, "", "HTTP 502"), "gh api repos/o/c/issues/2/comments failed: HTTP 502"),
+    ],
+)
+def test_post_gh_failure_is_a_post_error(tmp_path, kind, result, message):
+    held(tmp_path, suggested=())
+    gh = FakePostGh(fail={kind: result})
+    with pytest.raises(post.PostError) as exc:
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert str(exc.value) == message
+    rec = tasks.Store.load()[1]["issues"]["o/c#2"]
+    assert rec["status"] == "held" and not rec.get("commented")
+
+
+def test_post_gh_failure_message_is_redacted_and_bounded(tmp_path):
+    held(tmp_path, suggested=())
+    leaked = "ghp_" + "b" * 36
+    err = f"{leaked}\n" + "e" * 400
+    gh = FakePostGh(fail={"issue comment": (1, "stdout ignored", err)})
+    with pytest.raises(post.PostError) as exc:
+        post.post(CFG, "o/c", 2, runner=gh, env={})
+    text = str(exc.value)
+    assert leaked not in text and "stdout ignored" not in text
+    # The first 300 characters of the error are kept (newlines become spaces), then redacted.
+    assert text == "gh issue comment failed: [REDACTED] " + "e" * (300 - 41)
+
+
+def test_post_label_failure_keeps_comment_and_held(tmp_path):
+    held(tmp_path)
+    gh = FakePostGh(fail={"label list": (1, "", "HTTP 500")})
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["action"] == "created"
+    assert res["label_error"] == "gh label list failed: HTTP 500"
+    assert res["status"] == "held" and res["labels"] == []
+
+
+def test_post_finds_own_comment_among_several(tmp_path):
+    """Lines that are not JSON, and marked comments by others, are skipped."""
+    held(tmp_path, suggested=())
+    mine = {"id": 7, "html_url": "https://github.com/o/c/issues/2#issuecomment-7", "login": "me"}
+    lines = [
+        "not json",
+        json.dumps({"id": 5, "html_url": "x", "login": "someone"}),
+        json.dumps(mine),
+    ]
+    gh = FakePostGh(earlier=mine, earlier_out="\n".join(lines) + "\n")
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["action"] == "updated"
+    assert [c[:4] for c in gh.writes()] == [["api", "-X", "PATCH", "repos/o/c/issues/comments/7"]]
 
 
 # --- bot tag ---------------------------------------------------------------------------
