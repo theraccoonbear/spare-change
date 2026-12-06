@@ -10,7 +10,8 @@ and writes a local report for each. In repos set to `comment` mode it also
 posts one short, clearly automated triage comment per issue and applies
 existing labels; in `triage` mode it writes nothing to GitHub (see "Modes"
 below and `skills/spare-change-triage/SKILL.md`). The issue lifecycle, from
-grooming to merge, is in [docs/PROCESS.md](docs/PROCESS.md).
+grooming to merge, and the branch naming rule, is in
+[docs/PROCESS.md](docs/PROCESS.md).
 
 ## Prerequisites
 

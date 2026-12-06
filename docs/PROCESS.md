@@ -42,3 +42,16 @@ An issue can be groomed again, for example after it changes or after the
 owner asks for a fresh pass. The agent then edits its existing 🤖 comment in
 place instead of adding a new one. An earlier "yes" covers the decisions as
 they were; check the updated comment before relying on it.
+
+## Branch names
+
+Branches are named `<type>/<short-descriptive-slug>-<issue>`.
+
+- `type` is one of `feat`, `bug`, `chore`, `docs`, `test`, `ci` or `refactor`.
+- The slug is lowercase kebab-case, a few words.
+- `<issue>` is the GitHub issue number.
+- Example: `feat/equivalence-harness-8`.
+
+Every branch maps to an issue; file one first if none exists. This applies to
+people and to the agent's future draft-PR branches. It is documentation only
+for now and is not enforced in code.
