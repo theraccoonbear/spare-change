@@ -22,7 +22,8 @@ below and `skills/spare-change-triage/SKILL.md`).
 
 ## Setup
 
-1. `make setup` copies `.env.example` to `.env` (if absent) and builds the image.
+1. `make setup` copies `.env.example` to `.env` (if absent) and builds the
+   image (see "Building the image").
 2. On any machine with a browser, run `claude setup-token`, then store the
    token with `make rotate-claude-token` (hidden prompt). It must be a
    subscription login token (Pro or Max), never an API key.
@@ -47,6 +48,35 @@ below and `skills/spare-change-triage/SKILL.md`).
 variables such as `AGENT_NAME` or `TARGET_REPOS` are no longer read; their
 settings are in `config.toml`. An older `.env` that still has the tokens is
 migrated with `make secrets-import` (see "Secrets").
+
+### Building the image
+
+`make build` does two things:
+
+1. `scripts/fetch-claude.sh` (also `make fetch-claude`) downloads the pinned
+   Claude Code binary, about 420 MB, into a host cache:
+   `${XDG_CACHE_HOME:-~/.cache}/spare-change/claude/<version>/claude`
+   (set `CLAUDE_CACHE_ROOT` to use another directory). It verifies the sha256
+   and refuses a file that does not match. An existing verified file means no
+   network access at all. An interrupted download resumes from where it
+   stopped (`curl -C -`) on the next run. Instead of a total time limit, an
+   attempt is dropped only when it stalls (under 10 KB/s for 60 s); up to 20
+   attempts (`CLAUDE_FETCH_ATTEMPTS`) each resume the partial file.
+2. `podman build` with that directory as an additional build context named
+   `claude` (`--build-context claude=DIR`). The Containerfile copies the
+   binary from it and checks the sha256 again, so the build itself downloads
+   nothing for Claude Code and a cache miss in the image build costs no
+   re-download. `IMAGE=...` builds a different tag
+   (default `localhost/spare-change:latest`).
+
+The version and sha256 have one home, `claude.version`; the Makefile passes
+both to the Containerfile as build args. To bump Claude Code, change both
+lines there (the checksum is in the release's `manifest.json`, linux-x64),
+then `make build`. Old versions stay in the cache until removed by hand.
+
+Compose does not build or pull the image (`pull_policy: never`): run
+`make build` before `make up`. Building through compose would also build the
+same image once per service, in parallel.
 
 ### From dry run to live
 
@@ -585,7 +615,8 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 
 | Make target | Runs |
 | --- | --- |
-| `make up`, `down`, `restart`, `build`, `logs` | compose lifecycle (`up` also creates the host usage dir) |
+| `make up`, `down`, `restart`, `logs` | compose lifecycle (`up` also creates the host usage dir) |
+| `make build`, `fetch-claude` | fetch the pinned Claude Code binary into the host cache if needed, then build the image from it (see "Building the image") |
 | `make status` | `spare-change status`: config (secrets shown only as set/unset), usage, decision with reasons, agent state, triage progress |
 | `make tick` | `spare-change dispatch --once`, one tick now |
 | `make config` | `spare-change config`, validate and print the config |
@@ -851,7 +882,7 @@ be read and run outside Actions:
 | Job | What it does |
 | --- | --- |
 | `lint` | `scripts/ci-dev.sh lint`: builds the Containerfile `dev` stage with docker, then `ruff check` and `ruff format --check` with no network. |
-| `test` | `scripts/ci-dev.sh test`: the same image, `pytest` with no network. |
+| `test` | `scripts/ci-dev.sh test`: the same image, `pytest` with no network. The `dev` stage does not use the Claude Code binary, so CI never downloads it. |
 | `shellcheck` | `scripts/ci-shellcheck.sh`: shellcheck on the shell scripts. |
 | `gitleaks` | `scripts/ci-gitleaks.sh`: `scripts/gitleaks.sh history` with docker, using the image pinned by digest, over the full history. |
 
@@ -934,5 +965,6 @@ For readers who know pip but not uv:
   (`statusline-recorder.sh`).
 - `skills/spare-change-triage/SKILL.md`: the agent's instructions.
 - `config.toml`, `.env.example`, `Containerfile`, `compose.yaml`, `Makefile`.
+- `claude.version`: the pinned Claude Code version and sha256.
 - `docs/ROADMAP.md`: notes on what comes next.
 - `docs/background.md`: the original planning brief, kept for context.
