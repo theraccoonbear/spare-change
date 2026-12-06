@@ -3,23 +3,51 @@
 Each tick prints exactly one key=value line on stdout (for `make logs`) and
 records a dispatcher.decision event when the decision, action or reasons
 change, plus an hourly heartbeat.
+
+The loop (run_loop, Loop) adds two kinds of resilience:
+
+    config      ConfigKeeper re-reads config.toml before every tick. When the
+                file fails to load or validate, the loop keeps running on the
+                last config that did, emits one error event per distinct bad
+                file content and records the problem for `spare-change
+                status`. When the file is valid again it is used from the
+                next tick on and a config.reloaded event is emitted. At
+                startup there is no last good config, so a bad file still
+                stops the dispatcher.
+    tick errors A tick that errors (or finds no usage data) still sleeps
+                towards the last known 5h reset (plan_sleep), with a short
+                backoff that grows per consecutive error up to
+                interval_seconds. When such a tick lands within
+                interval_seconds + reset_margin_seconds of that reset and the
+                agent is, or may be, running, the loop stops it
+                (failsafe_stop) as reset_imminent would have.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import signal
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 from spare_change import clock, events, paths, templates, tokens
 from spare_change.clock import Clock
-from spare_change.config import Config, ConfigError, load_config
+from spare_change.config import (
+    Config,
+    ConfigError,
+    config_from_bytes,
+    load_config,
+    parse_config,
+    read_config_bytes,
+)
 from spare_change.decide import (
+    NODATA,
     START,
     STOP,
     Decision,
@@ -185,13 +213,20 @@ def next_sleep(cfg: Config | None, open5: float | None) -> float:
     return max(float(MIN_SLEEP_SECONDS), min(interval, pulled))
 
 
-def _error(msg: str, out: TextIO, now: float) -> TickResult:
-    msg = events.redact(msg.replace('"', "'").replace("\n", " "))
+def one_line(msg: str) -> str:
+    """A message as one redacted log-safe line."""
+    return events.redact(msg.replace('"', "'").replace("\n", " "))
+
+
+def _error(msg: str, out: TextIO, now: float, open5: float | None = None) -> TickResult:
+    """An error tick. open5 is the seconds until the 5h reset when the tick
+    got a reading before it failed."""
+    msg = one_line(msg)
     line = f'timestamp={ts_now(now)} decision=ERROR reason="{msg}"'
     print(line, file=out, flush=True)
     if DecisionLog().should_emit(f"ERROR|{msg}", now):
         events.emit("error", {"where": "dispatcher", "message": msg}, source="dispatcher", ts=now)
-    return TickResult(False, line)
+    return TickResult(False, line, open5=open5)
 
 
 def tick(
@@ -232,6 +267,9 @@ def tick(
     except HarnessError as exc:
         return _error(str(exc), out, now)
     only_schedule = schedule_only(sources)
+    # Seconds until the 5h reset of this reading, reported even if the tick
+    # fails further on, so the loop can still aim its next tick at the reset.
+    open5 = int(reading.five_hour.project(now)[0]) if reading is not None else None
 
     if reading is None and not only_schedule:
         line = (
@@ -245,7 +283,7 @@ def tick(
     try:
         state = agent_state or runner.state(name)
     except HarnessError as exc:
-        return _error(str(exc), out, now)
+        return _error(str(exc), out, now, open5)
 
     run = RunState()
 
@@ -283,7 +321,7 @@ def tick(
                     ts=now,
                 )
         except HarnessError as exc:
-            return _error(str(exc), out, now)
+            return _error(str(exc), out, now, open5)
         finally:
             if guard_critical:
                 guard_critical(False)
@@ -395,9 +433,330 @@ class _Shutdown(Exception):
     pass
 
 
+# --- last good config (issue #11) ---------------------------------------------------
+
+
+def config_state_path() -> Path:
+    """~/.spare-change/config.json: what the dispatcher's ConfigKeeper knows."""
+    return paths.state_dir() / "config.json"
+
+
+def read_config_state() -> dict:
+    """The dispatcher's config state (ConfigKeeper.save), or {}.
+
+    Keys: sha256 and loaded_at of the config in use, good (that config as
+    data, None while the dispatcher has none), and error (None, or message,
+    sha256 and since for the file that failed to load)."""
+    data = paths.read_json(config_state_path(), {})
+    return data if isinstance(data, dict) else {}
+
+
+def last_good_config(state: dict) -> Config | None:
+    """The config the dispatcher runs on, from read_config_state(), or None."""
+    good = state.get("good")
+    if not isinstance(good, dict):
+        return None
+    try:
+        return parse_config(good, "(last good config)")
+    except ConfigError:
+        return None
+
+
+def _digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+class ConfigKeeper:
+    """Loads config.toml before each tick and keeps the last good config.
+
+    load() returns the config from the file when it loads and validates.
+    When it does not, and an earlier load did, load() returns that earlier
+    config: the dispatcher keeps running on it. The problem is reported once
+    per distinct file content (by its sha256; an unreadable file by its
+    message) until the file loads again: an `error` event with where=config
+    and an ERROR log line. When the file is valid again it is used, and a
+    config.reloaded event is emitted. With no earlier good config (startup)
+    load() raises ConfigError.
+
+    The state is written to config_state_path() for `spare-change status`.
+    It holds the config in use as data; config.toml holds no secrets (they
+    come from the environment and podman secrets), and messages are redacted.
+    """
+
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        env: dict[str, str] | None = None,
+        out: TextIO | None = None,
+    ):
+        self.path = path
+        self.env = env
+        self.out = out
+        self.good: Config | None = None
+        self.good_sha256: str | None = None
+        self.loaded_at: float | None = None
+        # The current problem: message, sha256 and since (epoch), or None.
+        self.error: dict | None = None
+        self.invalid_since: float | None = None
+        # Problems reported since the last good load (sha256 keys).
+        self.reported: set[str] = set()
+
+    def load(self, now: float) -> Config:
+        digest = None
+        try:
+            where, raw = read_config_bytes(self.path)
+            digest = _digest(raw)
+            cfg = config_from_bytes(raw, where, self.env)
+        except ConfigError as exc:
+            message = one_line(str(exc))
+            key = digest or _digest(message.encode())
+            self._invalid(message, key, now)
+            if self.good is None:
+                raise
+            return self.good
+        self._valid(cfg, digest, now)
+        return cfg
+
+    def _valid(self, cfg: Config, digest: str, now: float) -> None:
+        recovered = self.error
+        changed = digest != self.good_sha256 or recovered is not None or self.good is None
+        if digest != self.good_sha256 or self.good is None:
+            self.loaded_at = now
+        self.good, self.good_sha256 = cfg, digest
+        self.error = None
+        if recovered is not None:
+            log("INFO", f"config valid again (sha256 {digest}); using it", now, self.out)
+            events.emit(
+                "config.reloaded",
+                {
+                    "sha256": digest,
+                    "invalid_since": clock.iso(self.invalid_since or recovered["since"]),
+                    "previous_error": recovered["message"],
+                },
+                source="dispatcher",
+                ts=now,
+            )
+            self.invalid_since = None
+            self.reported.clear()
+        if changed:
+            self.save()
+
+    def _invalid(self, message: str, key: str, now: float) -> None:
+        if self.error is not None and self.error["sha256"] == key:
+            return
+        self.error = {"message": message, "sha256": key, "since": now}
+        if self.invalid_since is None:
+            self.invalid_since = now
+        if key in self.reported:
+            self.save()  # status shows the current problem; no new event
+            return
+        self.reported.add(key)
+        if self.good is not None:
+            using = f"keeping the last good config (loaded at {clock.iso(self.loaded_at)})"
+        else:
+            using = "no good config loaded yet"
+        log("ERROR", f"{message} ({using})", now, self.out)
+        events.emit(
+            "error",
+            {
+                "where": "config",
+                "message": message,
+                "sha256": key,
+                "using_config_loaded_at": clock.iso(self.loaded_at) if self.good else None,
+            },
+            source="dispatcher",
+            ts=now,
+        )
+        self.save()
+
+    def save(self) -> None:
+        data = {
+            "sha256": self.good_sha256 if self.good else None,
+            "loaded_at": clock.iso(self.loaded_at) if self.good else None,
+            "good": self.good.model_dump(mode="json") if self.good else None,
+            "error": None
+            if self.error is None
+            else {**self.error, "since": clock.iso(self.error["since"])},
+        }
+        with contextlib.suppress(OSError):
+            paths.write_json(config_state_path(), data)
+
+
+# --- sleep and fail-safe after a failed tick (issue #16) ---------------------------
+
+BACKOFF_SECONDS = 60
+
+
+@dataclass
+class LoopState:
+    """What the loop carries from tick to tick."""
+
+    # Epoch of the 5h reset as last seen in a reading, when one was.
+    last_reset: float | None = None
+    # Consecutive error ticks.
+    failures: int = 0
+    # The last_reset before which failsafe_stop last stopped the agent.
+    failsafe_reset: float | None = None
+
+
+def error_backoff(cfg: Config, failures: int) -> float:
+    """Sleep after the failures-th consecutive error tick: min(interval,
+    BACKOFF_SECONDS), doubled per further error, capped at interval."""
+    interval = float(cfg.dispatcher.interval_seconds)
+    base = min(interval, float(BACKOFF_SECONDS))
+    return min(interval, base * 2 ** min(max(failures, 1) - 1, 20))
+
+
+def plan_sleep(cfg: Config, res: TickResult, now: float, loop: LoopState) -> float:
+    """Seconds until the next tick after `res` (the tick at `now`), updating
+    `loop`.
+
+    A tick with a reading aims at its own reset (next_sleep), exactly as
+    before. A tick without one (an error before the reading, or NODATA) aims
+    at the last known reset instead, so it is still pulled in to land
+    reset_margin_seconds before it. After an error tick the sleep is also at
+    most error_backoff().
+    """
+    if res.open5 is not None:
+        loop.last_reset = now + res.open5
+    loop.failures = 0 if res.ok else loop.failures + 1
+    open5 = res.open5
+    if open5 is None and loop.last_reset is not None:
+        open5 = loop.last_reset - now
+    sleep = next_sleep(cfg, open5)
+    if loop.failures:
+        sleep = min(sleep, error_backoff(cfg, loop.failures))
+    return sleep
+
+
+def failsafe_stop(
+    cfg: Config,
+    runner: AgentRunner,
+    res: TickResult,
+    now: float,
+    loop: LoopState,
+    out: TextIO | None = None,
+    guard_critical=None,
+) -> str:
+    """After a tick that reached no decision (an error, or NODATA): stop an
+    agent that is or may be running when the last known 5h reset is within
+    interval_seconds + reset_margin_seconds, the reset_imminent threshold.
+
+    A tick that cannot decide cannot apply reset_imminent, and a running
+    agent would run into the reset and open the next window. The agent's
+    state is read first; when that fails too, it may be running and the stop
+    is attempted anyway, once per reset (after a fail-safe stop only a
+    readable RUNNING state triggers another). Agents in other states
+    (STOPPED, MISSING, ...) are left alone, and dry_run only logs. A failed
+    stop is reported as an error; plan_sleep has already pulled the next tick
+    in towards reset - reset_margin_seconds (at least MIN_SLEEP_SECONDS
+    apart), and each of those ticks tries again until the reset passes.
+
+    Returns what happened: none, stopped, dry_run or failed.
+    """
+    out = out or sys.stdout
+    if res.ok and res.decision != NODATA:
+        return "none"
+    if loop.last_reset is None:
+        return "none"
+    left = loop.last_reset - now
+    if not 0 < left <= cfg.dispatcher.interval_seconds + cfg.budget.reset_margin_seconds:
+        return "none"
+    name = cfg.dispatcher.agent_name
+    try:
+        state: str | None = runner.state(name)
+    except HarnessError:
+        state = None  # unknown: may be running
+    if state is not None and state not in RUNNING_STATES:
+        return "none"
+    if state is None and loop.failsafe_reset == loop.last_reset:
+        return "none"  # stopped for this reset already; nothing has started it since
+    reasons = ["reset_imminent", "tick_error" if not res.ok else "nodata"]
+    shown = state or "unknown"
+    what = f"fail-safe stop: 5h reset in {left:.0f}s, agent state {shown}"
+    if cfg.dispatcher.dry_run:
+        log("WARN", f"{what} (dry_run: not stopped)", now, out)
+        return "dry_run"
+    try:
+        if guard_critical:
+            guard_critical(True)
+        runner.stop(name)
+    except HarnessError as exc:
+        _error(f"{what}: stop failed: {exc}", out, now)
+        return "failed"
+    finally:
+        if guard_critical:
+            guard_critical(False)
+    loop.failsafe_reset = loop.last_reset
+    RunState().stopped(now, Decision(STOP, reasons), None)
+    log("WARN", f"{what}: stopped", now, out)
+    events.emit(
+        "agent.stopped",
+        {"agent": name, "reasons": reasons, "failsafe": True, "state": shown},
+        source="dispatcher",
+        ts=now,
+    )
+    return "stopped"
+
+
+class Loop:
+    """The dispatcher loop, one step per tick. run_loop drives it with the
+    real clock and sleeps; tests call step() with their own times.
+
+    runner and sources (a function of the tick time returning the quota
+    sources) default to the configured harness, built per tick."""
+
+    def __init__(
+        self,
+        keeper: ConfigKeeper,
+        *,
+        runner: AgentRunner | None = None,
+        sources: Callable[[float], Sequence[QuotaSource]] | None = None,
+        out: TextIO | None = None,
+        guard_critical=None,
+    ):
+        self.keeper = keeper
+        self.runner = runner
+        self.sources = sources
+        self.out = out
+        self.guard_critical = guard_critical
+        self.state = LoopState()
+        self.last: TickResult | None = None
+
+    def step(self, now: float) -> float:
+        """Run the tick at `now`; return the seconds to sleep before the next."""
+        out = self.out or sys.stdout
+        cfg = self.keeper.load(now)
+        runner = self.runner or build_runner(cfg, Mngr())
+        try:
+            res = tick(
+                cfg,
+                now=now,
+                out=out,
+                runner=runner,
+                sources=self.sources(now) if self.sources else None,
+                guard_critical=self.guard_critical,
+            )
+        except _Shutdown:
+            raise
+        except Exception as exc:  # keep looping on unexpected failures
+            res = _error(f"unexpected {type(exc).__name__}: {exc}", out, now)
+        self.last = res
+        sleep = plan_sleep(cfg, res, now, self.state)
+        try:
+            failsafe_stop(cfg, runner, res, now, self.state, out, self.guard_critical)
+        except _Shutdown:
+            raise
+        except Exception as exc:
+            _error(f"unexpected in fail-safe stop {type(exc).__name__}: {exc}", out, now)
+        return sleep
+
+
 def run_loop(clock: Clock) -> int:
     """Tick every interval_seconds (pulled in before a 5h reset, see
-    next_sleep) until SIGTERM or SIGINT. `clock` gives each tick its time."""
+    plan_sleep) until SIGTERM or SIGINT. `clock` gives each tick its time.
+    See Loop and ConfigKeeper for what happens when a tick or the config
+    fails."""
     stop = threading.Event()
     critical = {"on": False}
 
@@ -415,11 +774,11 @@ def run_loop(clock: Clock) -> int:
     signal.signal(signal.SIGINT, on_signal)
 
     try:
+        keeper = ConfigKeeper()
         try:
-            cfg = load_config()
-        except ConfigError as exc:
-            log("ERROR", str(exc).replace("\n", " "), clock())
-            return 2
+            cfg = keeper.load(clock())
+        except ConfigError:
+            return 2  # ConfigKeeper logged it
         startup_summary(cfg, clock())
         try:
             log("INFO", f"wrote {write_mngr_config()}", clock())
@@ -433,21 +792,12 @@ def run_loop(clock: Clock) -> int:
             ts=clock(),
         )
 
+        loop = Loop(keeper, guard_critical=set_critical)
         while not stop.is_set():
-            try:
-                cfg = load_config()
-            except ConfigError:
-                cfg = None
-            open5 = None
-            try:
-                open5 = tick(cfg, clock=clock, guard_critical=set_critical).open5
-            except _Shutdown:
-                raise
-            except Exception as exc:  # keep looping on unexpected failures
-                _error(f"unexpected {type(exc).__name__}: {exc}", sys.stdout, clock())
+            sleep = loop.step(clock())
             if stop.is_set():
                 break
-            stop.wait(next_sleep(cfg, open5))
+            stop.wait(sleep)
     except _Shutdown:
         pass
     log("INFO", "stop requested; exiting", clock())

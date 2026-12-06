@@ -106,6 +106,17 @@ After editing, run `make restart`. The dispatcher re-reads the file every
 tick, but a single-file bind mount can keep showing the old file when an
 editor replaces it instead of writing in place.
 
+A file that fails to load or validate does not stop a running dispatcher: it
+keeps running on the last config that loaded, writes one `error` event (with
+`where: config`, the validation message and the file's sha256) per distinct
+bad file content, and `spare-change status` shows the problem (when the file
+does not load, status runs on the dispatcher's last good config and exits
+1). Once the file is valid again the dispatcher uses it from the next tick
+and writes a `config.reloaded` event. There is no time limit on running with
+a stale config; all budget rules keep applying. At startup there is no last
+good config, so a bad file still stops the dispatcher. The state is in
+`~/.spare-change/config.json`; config.toml holds no secrets.
+
 ## Modes
 
 What the agent may do on GitHub, per repo, by effective mode. Each mode
@@ -305,10 +316,24 @@ prevent that:
   less than 15 seconds. A tick therefore always lands just before each reset,
   and a running agent is stopped there. Without a usable reset time (no data,
   or a reading whose window has already reset) the sleep is `interval_seconds`.
+- A tick that fails (mngr or the quota source erroring, for example) or finds
+  no usage data aims at the last known reset instead, so it is still pulled
+  in. After an error the sleep is also at most a backoff of
+  min(`interval_seconds`, 60 s), doubled per consecutive error up to
+  `interval_seconds`. When such a tick lands within `interval_seconds` +
+  `reset_margin_seconds` of the last known reset (the `reset_imminent`
+  threshold) and the agent is running, or its state cannot be read, the
+  dispatcher stops it as `reset_imminent` would (`agent.stopped` with reasons
+  `reset_imminent`, `tick_error` or `nodata`, and `failsafe: true`). An
+  unreadable state triggers this stop once per reset; `dry_run` only logs it.
+  A failed stop is retried on every following tick until the reset passes.
+  With no reset ever seen the dispatcher cannot know when to stop, and only
+  the backoff applies.
 
 `min_run_seconds` keeps the dispatcher from starting a run that could only
 last a moment. Both rules are covered by `tests/test_reset_overrun.py`, which
-replays the first live run's timeline.
+replays the first live run's timeline; `tests/test_dispatcher_resilience.py`
+and the error sweep in `tests/test_cap_sweep.py` cover failed ticks.
 
 ### From decision to action
 
@@ -569,7 +594,8 @@ place. Set `attribution_label = ""` to turn this off.
 `~/.spare-change/events.jsonl` is an append-only log, one JSON object per line:
 `{"ts", "type", "source", "data"}`. Types include `dispatcher.decision`
 (written only when the decision, action or reasons change, plus an hourly
-heartbeat), `dispatcher.started`, `dispatcher.stopped`, `agent.created`,
+heartbeat), `dispatcher.started`, `dispatcher.stopped`, `config.reloaded`
+(config.toml loads again after a bad edit), `agent.created`,
 `agent.started`, `agent.stopped` (with reasons), `task.picked`, `task.done`
 (with the report path, status `done` or `held`, and whether a comment was
 posted), `task.posted` (the owner posted a held draft), `issue.commented`

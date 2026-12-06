@@ -8,7 +8,7 @@ from typing import TextIO
 from spare_change import client, clock, events, paths, tasks
 from spare_change.config import Config, config_path
 from spare_change.decide import decide, decide_schedule_only
-from spare_change.dispatcher import RunState, plan_action, secret_state
+from spare_change.dispatcher import RunState, plan_action, read_config_state, secret_state
 from spare_change.errors import HarnessError
 from spare_change.mngr import Mngr, MngrError
 from spare_change.quota import QuotaSource, schedule_only
@@ -39,6 +39,28 @@ def broker_lines(info_fn=None) -> list[str]:
         lines.append("github token expires: not checked yet")
     if tok.get("error"):
         lines.append(f"github token check error: {tok['error']}")
+    return lines
+
+
+def config_problem_lines(state: dict, config_invalid: bool = False) -> list[str]:
+    """The config problem the dispatcher reports (dispatcher.ConfigKeeper),
+    if any. config_invalid: the status itself runs on the last good config."""
+    lines = []
+    if config_invalid:
+        lines.append(
+            "config: INVALID; showing the dispatcher's last good config"
+            f" (loaded at {state.get('loaded_at') or 'n/a'})"
+        )
+    err = state.get("error")
+    if isinstance(err, dict):
+        if state.get("good"):
+            using = (
+                f"the dispatcher keeps the last good config (loaded at {state.get('loaded_at')})"
+            )
+        else:
+            using = "the dispatcher has no good config"
+        lines.append(f"config error since {err.get('since')} (sha256 {err.get('sha256')}): {using}")
+        lines.append(f"  {err.get('message')}")
     return lines
 
 
@@ -82,9 +104,10 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
            agent_state: str | None = None, broker_info=None,
            sources: Sequence[QuotaSource] | None = None,
            runner: AgentRunner | None = None,
-           now: float | None = None) -> int:  # fmt: skip
+           now: float | None = None, config_invalid: bool = False) -> int:  # fmt: skip
     """Write the status report. `now` (epoch seconds) is the decision time;
-    None reads the clock (the CLI)."""
+    None reads the clock (the CLI). config_invalid: config.toml does not
+    load and `cfg` is the dispatcher's last good config."""
     if now is None:
         now = clock.now()
     mngr = mngr or Mngr()
@@ -94,6 +117,8 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     d, b, s, a = cfg.dispatcher, cfg.budget, cfg.schedule, cfg.autonomy
     w("== config\n")
     w(f"path: {config_path()}\n")
+    for line in config_problem_lines(read_config_state(), config_invalid):
+        w(line + "\n")
     w(
         f"agent: {d.agent_name}  interval: {d.interval_seconds}s"
         f"  dry_run: {str(d.dry_run).lower()}\n"

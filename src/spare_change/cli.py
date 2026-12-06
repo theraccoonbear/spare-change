@@ -71,9 +71,15 @@ def cmd_dispatch(args) -> int:
 
 def cmd_status(args) -> int:
     cfg = _load()
-    if cfg is None:
+    if cfg is not None:
+        return status.render(cfg, sys.stdout)
+    # config.toml does not load. A running dispatcher keeps its last good
+    # config (dispatcher.ConfigKeeper): show the status under that one.
+    good = dispatcher.last_good_config(dispatcher.read_config_state())
+    if good is None:
         return 2
-    return status.render(cfg, sys.stdout)
+    status.render(good, sys.stdout, config_invalid=True)
+    return 1
 
 
 def cmd_config(args) -> int:

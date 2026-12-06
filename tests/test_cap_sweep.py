@@ -25,6 +25,18 @@ Invariants:
     e  cap_until is never later than the true reset of the window the capped
        run started in (or opened)
     f  the same scenario run twice writes identical events and log lines
+
+A second sweep (test_sweep_with_tick_errors) drives the same scenarios
+through dispatcher.Loop with injected tick errors: every tick in the last
+TICK_ERROR_BURST seconds before each true reset fails, and so does every
+third tick or so elsewhere. Errors come either from the quota source (no
+reading at all) or from the agent's state (reading seen, state unknown).
+Invariants a, b, e and f must hold as they are; c and d are skipped on
+error ticks, where no rule can be applied, and:
+
+    g  no agent is seen running at a tick at or after the last 5h reset the
+       dispatcher knew of before that tick, whoever started the run (the
+       fail-safe stop, dispatcher.failsafe_stop)
 """
 
 from __future__ import annotations
@@ -41,6 +53,7 @@ import pytest
 from spare_change import dispatcher, paths
 from spare_change.config import parse_config
 from spare_change.decide import START
+from spare_change.errors import HarnessError
 from spare_change.usage import FIVE_HOUR_SECONDS, SEVEN_DAY_SECONDS, Reading, Window
 
 W = FIVE_HOUR_SECONDS
@@ -59,6 +72,8 @@ MAX_RUN = [10, 30]
 INTERVALS = [60, 300, 900]
 STALE = [True, False]
 OPEN_HOURS = [False, True]
+TICK_ERRORS = ["usage", "state"]
+TICK_ERROR_BURST = 1200  # seconds before each true reset in which every tick fails
 
 
 @dataclass
@@ -91,8 +106,11 @@ class Agent:
         self.running = running
         self.clock = 0.0
         self.calls: list[tuple[str, float]] = []
+        self.fail_state = False
 
     def state(self, name):
+        if self.fail_state:
+            raise HarnessError("mngr list failed")
         return "RUNNING" if self.running else "STOPPED"
 
     def start(self, name, msg):
@@ -110,9 +128,22 @@ class Source:
 
     def __init__(self, reading):
         self.reading = reading
+        self.fail = False
 
     def read(self):
+        if self.fail:
+            raise HarnessError("mngr usage failed")
         return self.reading
+
+
+class FixedConfig:
+    """A ConfigKeeper stand-in: always the same config."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def load(self, now):
+        return self.cfg
 
 
 def drift(k: int) -> float:
@@ -142,7 +173,9 @@ def reference_start(t: float, rd: Reading, cfg, cap_reset: float | None) -> bool
     return cap_reset is None or t >= cap_reset
 
 
-def run_scenario(home: Path, date, prior, crossed, max_run, interval, stale, open_hours):
+def run_scenario(
+    home: Path, date, prior, crossed, max_run, interval, stale, open_hours, tick_errors=None
+):
     os.environ["SPARE_CHANGE_HOME"] = str(home)
     cfg = parse_config(
         {
@@ -172,14 +205,19 @@ def run_scenario(home: Path, date, prior, crossed, max_run, interval, stale, ope
     run.data.update(started_at=started, probe=False, observed=False, run_window_reset=known)
     run.save()
     agent = Agent(True)
+    source = Source(rd)
+    out = io.StringIO()
+    loop = dispatcher.Loop(FixedConfig(cfg), runner=agent, sources=lambda _now: [source], out=out)
     runs: dict[float, float | None] = {}  # start -> known reset at start (dispatcher starts)
     cap_resets: dict[float, float] = {started: world.reset_of_run(started)}
     run_start = started  # start of the run in progress, as the simulation saw it
     cap_reset: float | None = None  # true reset of the last capped run's window
     lines = []
-    errors = []
+    problems = []
+    failsafe = 0  # fail-safe stops (tick_errors only)
     live = 0  # ticks where the reference predicate expected a START
     k = 0
+    prev_t = t
     end = t + SPAN
     while t < end:
         if agent.running:
@@ -191,28 +229,40 @@ def run_scenario(home: Path, date, prior, crossed, max_run, interval, stale, ope
             rd = reading(t - 1, world.current(t)[1], week_reset)
         was_running = agent.running
         last_start = agent.calls[-1][1] if agent.calls and agent.calls[-1][0] == "start" else None
-        expect_start = not agent.running and reference_start(t, rd, cfg, cap_reset)
+        fail = tick_errors is not None and tick_fails(k, t, world)
+        source.reading = rd
+        source.fail = fail and tick_errors == "usage"
+        agent.fail_state = fail and tick_errors == "state"
+        expect_start = not fail and not agent.running and reference_start(t, rd, cfg, cap_reset)
+        known_reset = loop.state.last_reset  # as known before this tick
         agent.clock = t
-        out = io.StringIO()
-        res = dispatcher.tick(cfg, sources=[Source(rd)], runner=agent, now=t, out=out)
-        assert res.ok, res.line
+        sleep = loop.step(t)
+        res = loop.last
+        assert res.ok or fail, res.line
         lines.append(res.line)
-        reasons = res.line.split(" reasons=", 1)[1].split(" ", 1)[0].split(",")
+        reasons = res.line.split(" reasons=", 1)[1].split(" ", 1)[0].split(",") if res.ok else []
         stamp = f"{date} t={t - r0:+.0f}s {res.line}"
+        if fail and was_running and not agent.running:
+            failsafe += 1
+        # g: the previous tick knew a reset still ahead, and this one finds
+        # the agent running at or after it.
+        g_known = tick_errors is not None and known_reset is not None
+        if g_known and was_running and prev_t < known_reset <= t:
+            problems.append(f"g: running at/after known reset: {stamp}")
         # a
         if "run_time_cap" in reasons and not was_running and (cap_reset is None or t >= cap_reset):
-            errors.append(f"a: cap past the run's window reset: {stamp}")
+            problems.append(f"a: cap past the run's window reset: {stamp}")
         # b, d
         if was_running and last_start is not None:
             known = runs.get(last_start)
             if known is not None and t >= known:
-                errors.append(f"b: running at/after reset {known - r0:+.0f}: {stamp}")
-            if t - last_start > max_run * 60 + interval + 30:
-                errors.append(f"d: run age {t - last_start:.0f}s: {stamp}")
+                problems.append(f"b: running at/after reset {known - r0:+.0f}: {stamp}")
+            if not fail and tick_errors is None and t - last_start > max_run * 60 + interval + 30:
+                problems.append(f"d: run age {t - last_start:.0f}s: {stamp}")
         # c
         live += expect_start
         if expect_start and res.decision != START:
-            errors.append(f"c: reference START but {res.decision}: {stamp}")
+            problems.append(f"c: reference START but {res.decision}: {stamp}")
         if was_running and not agent.running and "run_time_cap" in reasons:
             cap_reset = cap_resets[run_start]
         if agent.running and not was_running:
@@ -225,17 +275,28 @@ def run_scenario(home: Path, date, prior, crossed, max_run, interval, stale, ope
         stored = paths.read_json(paths.state_dir() / "run.json", {})
         cap_until = stored.get("cap_until")
         if cap_until is not None and cap_reset is not None and cap_until > cap_reset:
-            errors.append(f"e: cap_until {cap_until - cap_reset:+.0f}s late: {stamp}")
+            problems.append(f"e: cap_until {cap_until - cap_reset:+.0f}s late: {stamp}")
         # Between ticks: a running agent runs into a reset and opens the next window.
-        nxt = t + dispatcher.next_sleep(cfg, res.open5) + drift(k)
+        nxt = t + sleep + drift(k)
         if agent.running:
             cur = world.current(t)
             if cur is not None and cur[1] < nxt:
                 world.request(cur[1] + FIRST_REQUEST)
-        t = nxt
+        prev_t, t = t, nxt
         k += 1
     events = (paths.state_dir() / "events.jsonl").read_text()
-    return errors, lines, events, live
+    if tick_errors is not None:
+        return problems, lines, events, failsafe
+    return problems, lines, events, live
+
+
+def tick_fails(k: int, t: float, world: World) -> bool:
+    """Error injection: every tick within TICK_ERROR_BURST of the true reset
+    of the open window, and every third tick or so elsewhere."""
+    cur = world.current(t)
+    if cur is not None and cur[1] - t <= TICK_ERROR_BURST:
+        return True
+    return k % 3 == 0
 
 
 GRID = list(itertools.product(DATES, PRIOR_OFFSETS, CROSSED, MAX_RUN, INTERVALS, STALE, OPEN_HOURS))
@@ -265,6 +326,36 @@ def test_sweep_invariants(tmp_path, monkeypatch):
     assert starts > len(GRID) // 2
     assert caps > len(GRID) // 4
     assert live > len(GRID) // 2
+
+
+ERROR_GRID = list(
+    itertools.product(
+        DATES, PRIOR_OFFSETS, CROSSED, [30], INTERVALS, STALE, OPEN_HOURS, TICK_ERRORS
+    )
+)
+
+
+def test_sweep_with_tick_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPARE_CHANGE_HOME", str(tmp_path / "unused"))
+    failures: list[str] = []
+    ticks = failed = failsafe = 0
+    for i, params in enumerate(ERROR_GRID):
+        problems, lines, events, n = run_scenario(tmp_path / f"e{i}", *params)
+        failsafe += n
+        failures += [f"{params}: {p}" for p in problems[:3]]
+        ticks += len(lines)
+        failed += sum(" decision=ERROR " in line for line in lines)
+        if i % 15 == 0:  # f
+            again = run_scenario(tmp_path / f"er{i}", *params)
+            if (again[1], again[2]) != (lines, events):
+                failures.append(f"{params}: f: second run differs")
+    print(
+        f"\n{len(ERROR_GRID)} scenarios, {ticks} ticks, {failed} errors, {failsafe} fail-safe stops"
+    )
+    assert not failures, "\n".join(failures[:40])
+    # The errors hit running agents before resets.
+    assert failed > ticks // 4
+    assert failsafe > len(ERROR_GRID) // 2
 
 
 def test_sweep_catches_the_legacy_cap(tmp_path, monkeypatch):
