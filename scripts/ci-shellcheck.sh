@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # CI helper: run the runner's preinstalled shellcheck over the repository's shell
 # scripts. Keep the list in step with SHELL_SCRIPTS in the Makefile.
-# SHELL_SCRIPTS in the Makefile.
 set -euo pipefail
 
 scripts=(
