@@ -129,9 +129,11 @@ anything, try to answer each open question yourself from the evidence:
 - README, CONTRIBUTING, CLAUDE.md, AGENTS.md and the owner's `notes`;
 - how similar things are already done elsewhere in the codebase.
 
-Each question you settle becomes a decision with its rationale, for example
-"Decided: **a test-only helper**, because the other fixtures in tests/ are
-built the same way". The owner overrides a decision by its number.
+Each question you settle becomes a numbered decision with a short reason, for
+example "**A test-only helper**: the other fixtures in tests/ are built the
+same way". The owner overrides a decision by its number (see
+`docs/PROCESS.md` in the Spare Change repo; the comment links to it, so do not
+explain the process in the comment).
 
 Open questions are the exception: at most 2, and only for genuine owner
 preferences that the evidence cannot settle (for example naming or taste).
@@ -154,9 +156,11 @@ Before `task done`, check all of these:
    a split into sub-issues.
 5. Nothing claims to have been run, reproduced or tested; "Not verified" in
    the report says what was only read.
-6. `spare-change task check-comment` passes (it checks the comment's sections,
-   the checklist and the open-question count; `task done` runs the same
-   check).
+6. The comment is short: about 200 words for a typical issue, never much
+   over 300. Detail goes in the report.
+7. `spare-change task check-comment` passes (it checks the comment's sections,
+   the checklist, the numbered plan and the open-question count, and warns
+   above 300 words; `task done` runs the same check).
 
 ## Hold mode (`hold_writes` true)
 
@@ -185,15 +189,13 @@ At most one grooming comment per issue. A re-run updates it in place.
 1. Draft the comment in `comment_path`, starting from
    `spare-change task comment-template` (`templates/triage-comment.md`). The
    first line must be the marker exactly as in `comment_marker` (`<!-- spare-change:triage v1 -->`).
-   Keep the template's bot tag line (it starts with
-   🤖 **Automated grooming**) unchanged as the first line after the marker,
-   and keep every bold section label: Problem, Acceptance criteria, Proposed
-   solution, Plan, Test plan, Decisions made, Size / risk / dependencies,
-   Ready for agent, Open questions. Write "None" under Open questions when
-   there are none. Keep the closing "To approve" line: the owner replies
-   "yes" (or overrides by number) and adds the opt-in label; you never add
-   it. Keep it short, under about 350 words. No links to local files, no
-   report paths, no speculation about people.
+   Keep the template's bot tag line (🤖 Groomed by Spare Change ...)
+   unchanged as the first line after the marker, and the bold section labels
+   Problem, Acceptance criteria, Plan, Decisions and Size / risk / deps /
+   ready. Leave the Open questions section out entirely when there are none.
+   Keep the footer line with the process link unchanged except for the
+   date; do not add approval instructions. Keep it to about 200 words. No
+   links to local files, no report paths, no speculation about people.
 2. Look for an earlier grooming comment:
    ```
    gh api user --jq .login
@@ -236,17 +238,21 @@ full text):
 
 - **Problem**: what is wrong or wanted, refined, in one or two sentences.
 - **Acceptance criteria**: a checklist (`- [ ] ...`) of testable outcomes.
-- **Proposed solution**: the concrete change, naming files and functions.
-- **Plan**: ordered steps, each small enough for one PR; or a proposed split
-  into sub-issues when the work is too big (proposed only, never created).
-- **Test plan**: tests to add or change and the command that runs them.
-- **Decisions made**: numbered; each is the decision in bold and the evidence
-  that settled it. The owner overrides by number.
-- **Size / risk / dependencies**: S, M or L; low, medium or high; blocking or
-  related issues.
-- **Ready for agent**: yes or no, with the condition.
-- **Open questions**: "None", or at most 2 numbered owner-preference
-  questions, each with a recommended answer.
+- **Plan**: numbered steps naming the files and functions to change, each
+  small enough for one PR; or a proposed split into sub-issues when the work
+  is too big (proposed only, never created).
+- **Decisions**: numbered, one line each: the decision in bold and a short
+  reason from the evidence. The owner overrides by number.
+- **Size / risk / deps / ready**: one line: S, M or L; low, medium or high;
+  blocking or related issues, or none; ready for agent yes or no, with the
+  condition.
+- **Open questions**: only when there are any; at most 2 numbered
+  owner-preference questions, each with a recommended answer. Omit the
+  section otherwise.
+
+The type, area, suggested labels and test plan go in the report, not the
+comment. The footer links to `docs/PROCESS.md`, which explains how the owner
+approves; the comment does not repeat it.
 
 ## Report template
 

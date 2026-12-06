@@ -31,8 +31,10 @@ triage/<slug>/history/. The posted comment, if any, stays on GitHub; the
 next post (agent in comment mode, or `task post`) edits it in place.
 
 Every comment draft is checked by comment_problems() at `task done` (and by
-`task check-comment`): required sections, a testable checklist, and at most
-MAX_OPEN_QUESTIONS open questions, each with a recommended answer.
+`task check-comment`): required sections, a testable checklist, a numbered
+plan, and at most MAX_OPEN_QUESTIONS open questions (the section is optional),
+each with a recommended answer. comment_warnings() flags a comment over
+MAX_COMMENT_WORDS words.
 
 One-issue mode (env SPARE_CHANGE_ONE_ISSUE=owner/repo#N): `task next` returns
 only that issue, and nothing once it is done or held.
@@ -82,15 +84,18 @@ REPORT_SECTIONS = (
 COMMENT_SECTIONS = (
     "Problem",
     "Acceptance criteria",
-    "Proposed solution",
     "Plan",
-    "Test plan",
-    "Decisions made",
-    "Size / risk / dependencies",
-    "Ready for agent",
-    "Open questions",
+    "Decisions",
+    "Size / risk / deps / ready",
 )
+# Optional: omitted when there are none.
+OPEN_QUESTIONS = "Open questions"
 MAX_OPEN_QUESTIONS = 2
+# Above this many words, `task done` and `task check-comment` warn.
+MAX_COMMENT_WORDS = 300
+# The issue lifecycle every grooming comment links to, instead of explaining it.
+SPARE_CHANGE_REPO = "theraccoonbear/spare-change"
+PROCESS_URL = f"https://github.com/{SPARE_CHANGE_REPO}/blob/main/docs/PROCESS.md"
 _BOLD_LABEL = re.compile(r"^\*\*([^*]+?)\*\*:?")
 _NUMBERED = re.compile(r"^\d+[.)]\s+\S")
 _CHECKBOX = re.compile(r"^[-*]\s+\[[ xX]\]\s+\S")
@@ -350,7 +355,7 @@ def comment_sections(text: str) -> dict[str, list[str]]:
 
     A section starts at a line beginning `**Label**` or `**Label:**`; its
     lines are the rest of that line plus the following non-blank lines, up to
-    the next such label, the approval line or the closing <sub> line."""
+    the next such label or the closing <sub> line."""
     out: dict[str, list[str]] = {}
     lines: list[str] | None = None
     for raw in text.splitlines():
@@ -361,7 +366,7 @@ def comment_sections(text: str) -> dict[str, list[str]]:
             rest = line[m.end() :].strip()
             if rest:
                 lines.append(rest)
-        elif line.startswith(("<sub>", "To approve")):
+        elif line.startswith("<sub>"):
             lines = None
         elif lines is not None and line:
             lines.append(line)
@@ -382,8 +387,9 @@ def comment_problems(text: str) -> list[str]:
     """Why a grooming comment draft is not acceptable; [] when it is.
 
     Checks the marker, every COMMENT_SECTIONS label, a checklist under
-    Acceptance criteria, numbered decisions (or None), and at most
-    MAX_OPEN_QUESTIONS open questions, each with a recommended answer."""
+    Acceptance criteria, a numbered plan, numbered decisions (or None), and,
+    when the optional Open questions section is there, at most
+    MAX_OPEN_QUESTIONS numbered questions, each with a recommended answer."""
     problems: list[str] = []
     if TRIAGE_MARKER not in text:
         problems.append(f"the marker {TRIAGE_MARKER} is missing")
@@ -394,20 +400,23 @@ def comment_problems(text: str) -> list[str]:
     criteria = sections.get("acceptance criteria")
     if criteria is not None and not any(_CHECKBOX.match(x) for x in criteria):
         problems.append("Acceptance criteria needs a checklist of testable items (- [ ] ...)")
-    decisions = sections.get("decisions made")
-    if decisions is not None:
-        body = [x for x in decisions if not x.startswith("(")]
-        if not (_numbered_items(body) or (body and _NONE.match(body[0]))):
-            problems.append("Decisions made needs numbered decisions, or None")
-    questions = sections.get("open questions")
-    if questions is not None and not (questions and _NONE.match(questions[0])):
+    plan = sections.get("plan")
+    if plan is not None and not _numbered_items(plan):
+        problems.append("Plan needs numbered steps")
+    decisions = sections.get("decisions")
+    if decisions is not None and not (
+        _numbered_items(decisions) or (decisions and _NONE.match(decisions[0]))
+    ):
+        problems.append("Decisions needs numbered decisions, or None")
+    questions = sections.get(OPEN_QUESTIONS.lower())
+    if questions is not None:
         items = _numbered_items(questions)
         if not items:
-            problems.append("Open questions must be None or numbered questions")
+            problems.append("Open questions must be numbered; omit the section when there are none")
         if len(items) > MAX_OPEN_QUESTIONS:
             problems.append(
                 f"{len(items)} open questions; at most {MAX_OPEN_QUESTIONS} are allowed."
-                " Settle the rest from the evidence and list them under Decisions made"
+                " Settle the rest from the evidence and list them under Decisions"
             )
         for i, item in enumerate(items, 1):
             if "recommend" not in item.lower():
@@ -415,13 +424,32 @@ def comment_problems(text: str) -> list[str]:
     return problems
 
 
-def check_comment(path: Path) -> list[str]:
-    """comment_problems() for the draft at PATH."""
+def comment_words(text: str) -> int:
+    """Visible words in a comment, without the hidden marker and the footer."""
+    lines = [
+        ln for ln in text.splitlines() if TRIAGE_MARKER not in ln and not ln.startswith("<sub>")
+    ]
+    return len(" ".join(lines).split())
+
+
+def comment_warnings(text: str) -> list[str]:
+    """Advice that does not block `task done`: a comment that is too long."""
+    words = comment_words(text)
+    if words > MAX_COMMENT_WORDS:
+        return [
+            f"the comment has {words} words; keep it under about {MAX_COMMENT_WORDS}"
+            " (the detail belongs in the report)"
+        ]
+    return []
+
+
+def check_comment(path: Path) -> tuple[list[str], list[str]]:
+    """(problems, warnings) for the draft at PATH."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return [f"comment draft {path} cannot be read"]
-    return comment_problems(text)
+        return [f"comment draft {path} cannot be read"], []
+    return comment_problems(text), comment_warnings(text)
 
 
 def issue_updated_at(repo: str, number: int, runner: Runner) -> str | None:
@@ -506,7 +534,10 @@ def mark_done(
     if comment_url and not draft.is_file():
         raise TaskError(f"the posted comment's draft must be kept at {draft}")
     if draft.is_file():
-        problems = check_comment(draft)
+        problems, warnings = check_comment(draft)
+        for warning in warnings:
+            if warn:
+                warn(f"comment draft {draft}: {warning}")
         if problems:
             raise TaskError(f"comment draft {draft}: " + "; ".join(problems))
     path = Path(report).expanduser()
@@ -642,11 +673,12 @@ def render_template(task: dict, today: str | None = None) -> str:
     )
 
 
-def render_comment_template(today: str | None = None, label: str = "agent-ok") -> str:
-    """The grooming comment skeleton, dated `today` (None: the clock's date),
-    naming the repo's opt-in `label`."""
+def render_comment_template(today: str | None = None) -> str:
+    """The grooming comment skeleton, dated `today` (None: the clock's date)."""
     date = today or clock.day(clock.now())
-    return templates.render("triage-comment.md", marker=TRIAGE_MARKER, date=date, label=label)
+    return templates.render(
+        "triage-comment.md", marker=TRIAGE_MARKER, date=date, process_url=PROCESS_URL
+    )
 
 
 def _archive(path: Path, stamp: str) -> str | None:

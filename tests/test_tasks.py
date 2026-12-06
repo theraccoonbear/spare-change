@@ -51,23 +51,15 @@ GROOMED_SECTIONS = """\
 **Acceptance criteria:**
 - [ ] `parse("a ")` keeps the space.
 
-**Proposed solution:** keep the whitespace in `src/parse.py:tokenize`.
-
 **Plan:**
-1. Change `tokenize` and add a test.
+1. `src/parse.py`: keep the whitespace in `tokenize`; add a case to tests/test_parse.py.
 
-**Test plan:** a case in tests/test_parse.py; `make test`.
+**Decisions:**
+1. **Keep the space**: the README documents it.
 
-**Decisions made** (reply "yes" to accept all, or override by number):
-1. Decided: **keep the space**, because the README documents it.
-
-**Size / risk / dependencies:** S / low / none.
-
-**Ready for agent:** yes.
-
-**Open questions:** None.
+**Size / risk / deps / ready:** S / low / none / ready: yes
 """
-GROOMED = f"{TRIAGE_MARKER}\n\N{ROBOT FACE} **Automated grooming**\n\n{GROOMED_SECTIONS}"
+GROOMED = f"{TRIAGE_MARKER}\n\N{ROBOT FACE} Groomed by Spare Change\n\n{GROOMED_SECTIONS}"
 
 
 def write_comment(repo="o/c", number=1, body=GROOMED):
@@ -348,7 +340,7 @@ def test_done_rejects_writes_in_triage_mode(tmp_path):
 def test_comment_template_has_marker():
     text = tasks.render_comment_template()
     assert text.startswith("<!-- spare-change:triage v1 -->\n")
-    assert "Automated grooming" in text
+    assert "Groomed by Spare Change" in text
     assert "Automated triage" not in text
 
 

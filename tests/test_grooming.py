@@ -47,17 +47,28 @@ def test_acceptance_criteria_need_a_checklist():
     ]
 
 
+DECISION = "1. **Keep the space**: the README documents it."
+STEP = "1. `src/parse.py`: keep the whitespace in `tokenize`; add a case to tests/test_parse.py."
+
+
 def test_decisions_need_numbers_or_none():
-    body = GROOMED.replace("1. Decided: **keep the space**, because the README documents it.",
-                           "We will see.")  # fmt: skip
-    assert tasks.comment_problems(body) == ["Decisions made needs numbered decisions, or None"]
-    body = GROOMED.replace("1. Decided: **keep the space**, because the README documents it.",
-                           "None.")  # fmt: skip
-    assert tasks.comment_problems(body) == []
+    body = GROOMED.replace(DECISION, "We will see.")
+    assert tasks.comment_problems(body) == ["Decisions needs numbered decisions, or None"]
+    assert tasks.comment_problems(GROOMED.replace(DECISION, "None.")) == []
+
+
+def test_plan_needs_numbered_steps():
+    body = GROOMED.replace(STEP, "Change the parser.")
+    assert tasks.comment_problems(body) == ["Plan needs numbered steps"]
+
+
+def test_open_questions_section_is_optional():
+    assert "Open questions" not in GROOMED
+    assert tasks.comment_problems(GROOMED) == []
 
 
 def _questions(*items: str) -> str:
-    return GROOMED.replace("**Open questions:** None.", "**Open questions:**\n" + "\n".join(items))
+    return GROOMED + "\n**Open questions:**\n" + "\n".join(items) + "\n"
 
 
 def test_two_questions_with_recommendations_pass():
@@ -73,7 +84,7 @@ def test_more_than_two_questions_fail():
     body = _questions(*(f"{i}. Q{i}? Recommended: yes." for i in (1, 2, 3)))
     assert tasks.comment_problems(body) == [
         "3 open questions; at most 2 are allowed."
-        " Settle the rest from the evidence and list them under Decisions made"
+        " Settle the rest from the evidence and list them under Decisions"
     ]
 
 
@@ -82,9 +93,34 @@ def test_question_without_recommendation_fails():
     assert tasks.comment_problems(body) == ["open question 2 has no recommended answer"]
 
 
-def test_open_questions_must_be_numbered_or_none():
-    body = _questions("Maybe later.")
-    assert tasks.comment_problems(body) == ["Open questions must be None or numbered questions"]
+def test_open_questions_must_be_numbered():
+    for body in (_questions("Maybe later."), _questions("None.")):
+        assert tasks.comment_problems(body) == [
+            "Open questions must be numbered; omit the section when there are none"
+        ]
+
+
+def test_word_count_warns_above_the_limit():
+    assert tasks.comment_warnings(GROOMED) == []
+    words = tasks.comment_words(GROOMED)
+    assert 30 < words < 80
+    footer = f"<sub>Groomed 2026-12-06 · [process]({tasks.PROCESS_URL})</sub>\n"
+    assert tasks.comment_words(GROOMED + footer) == words
+    long = GROOMED.replace("the README documents it.", "word " * 300)
+    (warning,) = tasks.comment_warnings(long)
+    assert warning.startswith(f"the comment has {tasks.comment_words(long)} words")
+    assert tasks.comment_problems(long) == []
+
+
+def test_long_comment_warns_but_does_not_block_done(tmp_path):
+    tasks.next_task(CFG, FakeGh({"o/c": [issue(2)]}), env={**HOLD, **ONE})
+    write_comment("o/c", 2, body=GROOMED.replace("the README documents it.", "word " * 300))
+    warnings = []
+    rec = tasks.mark_done(
+        CFG, "o/c", 2, str(write_report(tmp_path)), env=HOLD, warn=warnings.append
+    )
+    assert rec["status"] == "held"
+    assert len(warnings) == 1 and "words; keep it under about 300" in warnings[0]
 
 
 # --- task done and check-comment --------------------------------------------------------
@@ -129,6 +165,10 @@ def test_cli_check_comment(make_config, run_cli, monkeypatch, tmp_path):
     bad.write_text(_questions("1. Which?"))
     rc, _, err = run_cli("task", "check-comment", "--path", str(bad))
     assert rc == 1 and "open question 1 has no recommended answer" in err
+    long = tmp_path / "long.md"
+    long.write_text(GROOMED.replace("the README documents it.", "word " * 300))
+    rc, _, err = run_cli("task", "check-comment", "--path", str(long))
+    assert rc == 0 and "warning: the comment has" in err
 
 
 # --- retriage ---------------------------------------------------------------------------

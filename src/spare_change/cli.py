@@ -159,10 +159,7 @@ def cmd_task(args) -> int:
         print(tasks.render_template({k: v for k, v in cur.items() if v}), end="")
         return 0
     if args.task_cmd == "comment-template":
-        _, data = tasks.Store.load()
-        repo = cfg.repo((data.get("current") or {}).get("repo", ""))
-        label = repo.label if repo is not None else "agent-ok"
-        print(tasks.render_comment_template(label=label), end="")
+        print(tasks.render_comment_template(), end="")
         return 0
     if args.task_cmd == "check-comment":
         if args.path:
@@ -175,7 +172,9 @@ def cmd_task(args) -> int:
                       file=sys.stderr)  # fmt: skip
                 return 2
             path = tasks.comment_path(cur["repo"], int(cur["number"]))
-        problems = tasks.check_comment(path)
+        problems, warnings = tasks.check_comment(path)
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
         for problem in problems:
             print(f"spare-change task check-comment: {problem}", file=sys.stderr)
         if problems:

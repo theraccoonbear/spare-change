@@ -40,12 +40,10 @@ from spare_change.guard import REAL, TRIAGE_MARKER_PREFIX, Context
 LABEL_LIMIT = 500
 
 # First visible line of every posted grooming comment (templates/triage-comment.md).
-BOT_TAG = (
-    "\N{ROBOT FACE} **Automated grooming** by the repo owner's Spare Change agent."
-    " The owner reviews it; it may be wrong."
-)
-# Headers earlier drafts were rendered with: the "triage" tag with the robot
-# face, and before it the same text without it (two lines in the file).
+BOT_TAG = "\N{ROBOT FACE} Groomed by Spare Change (automated; may be wrong)."
+# Headers earlier drafts were rendered with, replaced at post time: the
+# "Automated triage" tag with the robot face, and before it the same text
+# without it (two lines in the file).
 OLD_BOT_TAGS = (
     "\N{ROBOT FACE} **Automated triage** by the repo owner's Spare Change agent."
     " The owner reviews it; it may be wrong.",

@@ -439,7 +439,7 @@ def test_post_triage_repo_refused(tmp_path):
 def test_bot_tag_matches_the_template():
     rendered = tasks.render_comment_template()
     assert rendered.splitlines()[:2] == [TRIAGE_MARKER, post.BOT_TAG]
-    assert post.BOT_TAG.startswith("\N{ROBOT FACE} **Automated grooming**")
+    assert post.BOT_TAG.startswith("\N{ROBOT FACE} Groomed by Spare Change")
 
 
 @pytest.mark.parametrize(
@@ -485,7 +485,7 @@ def test_post_guarantees_the_bot_tag(tmp_path, body, action):
     assert len(gh.bodies) == 1
     posted = gh.bodies[0]
     assert posted.splitlines()[:2] == [TRIAGE_MARKER, post.BOT_TAG]
-    assert posted.count("Automated grooming") == 1
+    assert posted.count(post.BOT_TAG) == 1
     assert "Automated triage" not in posted
     assert posted.endswith(REST)
     # The draft is left as the agent wrote it; a changed body is posted from a copy.

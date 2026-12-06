@@ -80,6 +80,7 @@ COPY skills/ skills/
 COPY tests/ tests/
 COPY guard/ guard/
 COPY host/ host/
+COPY docs/ docs/
 CMD ["uv", "run", "--no-sync", "pytest"]
 
 FROM ${BASE_IMAGE}

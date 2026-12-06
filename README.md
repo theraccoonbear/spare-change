@@ -9,7 +9,8 @@ weekly limits is left. The agent triages open issues in the configured repos
 and writes a local report for each. In repos set to `comment` mode it also
 posts one short, clearly automated triage comment per issue and applies
 existing labels; in `triage` mode it writes nothing to GitHub (see "Modes"
-below and `skills/spare-change-triage/SKILL.md`).
+below and `skills/spare-change-triage/SKILL.md`). The issue lifecycle, from
+grooming to merge, is in [docs/PROCESS.md](docs/PROCESS.md).
 
 ## Prerequisites
 
@@ -503,14 +504,16 @@ alternatives rejected, plan, test plan, decisions made, size, risk and
 dependencies, whether it is ready for an agent, open questions, what was not
 verified, and a suggested next step. `make triage-report` lists them.
 
-The comment (`templates/triage-comment.md`) is the short form: Problem,
-Acceptance criteria (a checklist), Proposed solution, Plan, Test plan,
-Decisions made, Size / risk / dependencies, Ready for agent and Open
-questions, then the approval line: reply "yes" (or override decisions by
-number) and add the opt-in label. Only the owner adds that label. `task
-done` and `spare-change task check-comment` refuse a draft that lacks a
-section, has no checklist, or has more than 2 open questions or one without
-a recommended answer.
+The comment (`templates/triage-comment.md`) is the short form, about 200
+words: Problem, Acceptance criteria (a checklist), Plan (numbered steps naming
+the files), Decisions (numbered, one line each), one line for size, risk,
+dependencies and readiness, and Open questions only when there are any. It
+ends with a link to [docs/PROCESS.md](docs/PROCESS.md), which explains how the
+owner approves ("yes", or overrides by number, then the `agent-ok` label), so
+the comment does not. `task done` and `spare-change task check-comment` refuse
+a draft that lacks a section, has no checklist or numbered plan, or has more
+than 2 open questions or one without a recommended answer; they warn when the
+comment is over 300 words. The link's target is `tasks.PROCESS_URL`.
 
 In comment mode the agent also posts the grooming comment on the issue,
 starting with the hidden marker `<!-- spare-change:triage v1 -->` and then
@@ -606,7 +609,7 @@ looks for the marker first) or the owner runs `make post` for a held draft
 Every posted grooming comment says, as its first visible line (right after
 the hidden marker):
 
-> 🤖 **Automated grooming** by the repo owner's Spare Change agent. The owner reviews it; it may be wrong.
+> 🤖 Groomed by Spare Change (automated; may be wrong).
 
 This is the first line of `templates/triage-comment.md`, so new drafts carry
 it. The marker keeps its `triage` name so later runs still find and update

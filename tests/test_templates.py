@@ -54,23 +54,33 @@ def test_report_holds_the_full_working():
 
 
 def test_comment_template_structure():
-    text = tasks.render_comment_template(label="ok-label")
+    text = tasks.render_comment_template()
     lines = text.splitlines()
     assert lines[:2] == [TRIAGE_MARKER, post.BOT_TAG]
     labels = [m.group(1).rstrip(":") for ln in lines if (m := re.match(r"^\*\*([^*]+)\*\*", ln))]
-    assert labels == list(tasks.COMMENT_SECTIONS)
-    assert 'reply "yes"' in text
-    assert "`ok-label` label. Only the owner adds that label." in text
-    assert lines[-1] == "<sub>Groomed 2026-12-05. A re-run updates this comment.</sub>"
-    assert "{" not in text.replace("{braced}", "")
+    assert labels == [*tasks.COMMENT_SECTIONS, tasks.OPEN_QUESTIONS]
+    assert lines[-1] == f"<sub>Groomed 2026-12-05 · [process]({tasks.PROCESS_URL})</sub>"
+    assert "{" not in text
+    # The process is explained once, in docs/PROCESS.md, not in every comment.
+    for boilerplate in ("To approve", 'reply "yes"', "override by number", "agent-ok"):
+        assert boilerplate not in text
+    for dropped in ("**Type:**", "**Area:**", "**Suggested labels:**"):
+        assert dropped not in text
+    assert tasks.comment_words(text) <= 200
+
+
+def test_process_url_points_at_the_process_doc():
+    assert tasks.PROCESS_URL.startswith(f"https://github.com/{tasks.SPARE_CHANGE_REPO}/")
+    assert tasks.PROCESS_URL.endswith("/blob/main/docs/PROCESS.md")
+    doc = (TEMPLATES.parent / "docs/PROCESS.md").read_text()
+    for needle in ('"yes"', "by number", "`agent-ok`", "`spare-change`", "Ready for agent",
+                   "draft", "merge", "existing 🤖 comment"):  # fmt: skip
+        assert needle in doc, needle
+    assert "docs/PROCESS.md" in (TEMPLATES.parent / "README.md").read_text()
 
 
 def test_comment_template_passes_its_own_check():
     assert tasks.comment_problems(tasks.render_comment_template()) == []
-
-
-def test_comment_template_default_label():
-    assert "`agent-ok` label" in tasks.render_comment_template()
 
 
 def test_templates_take_the_date():
