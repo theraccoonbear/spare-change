@@ -14,7 +14,7 @@ BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
 SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
 	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh \
 	scripts/gitleaks.sh scripts/pre-commit.sh scripts/fetch-claude.sh \
-	scripts/test-makefile-env.sh
+	scripts/test-makefile-env.sh scripts/autostart.sh scripts/test-autostart.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR ?= $(HOME)/.local/state/spare-change/host-usage
 # Written by the dispatcher (dispatcher-status.json), read by the recorder.
@@ -25,7 +25,7 @@ CONFIG ?= config.toml
 .PHONY: help setup host-dir fetch-claude build up down restart logs status tick config check-config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post retriage \
 	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
-	hooks leaks
+	hooks leaks autostart-install autostart-uninstall autostart-status
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -71,6 +71,15 @@ up: host-dir ## Start the broker and dispatcher containers in the background
 
 down: ## Stop the container and take it down (the volume is kept)
 	$(COMPOSE) down
+
+autostart-install: ## Start on boot: install and enable the systemd user unit (see README, "Start on boot")
+	scripts/autostart.sh install
+
+autostart-uninstall: ## Disable and remove the boot unit (running containers are kept)
+	scripts/autostart.sh uninstall
+
+autostart-status: ## Show whether the boot unit is enabled and active, and the linger setting
+	scripts/autostart.sh status
 
 restart: down up ## Recreate the container (after editing .env or config.toml)
 

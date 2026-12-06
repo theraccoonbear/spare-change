@@ -23,6 +23,7 @@ jobs:
           persist-credentials: false
       - run: scripts/ci-dev.sh lint
       - run: scripts/test-makefile-env.sh
+      - run: scripts/test-autostart.sh
 
   test:
     name: test

@@ -88,6 +88,47 @@ and executes nothing. Watch `make logs` for a while and check the decisions
 and reasons. Then set `dry_run = false` in `config.toml` (or `DRY_RUN=false` in
 `.env`, which overrides it) and run `make restart`.
 
+### Start on boot
+
+By default nothing restarts after a host reboot. `make autostart-install`
+installs a systemd user unit (`spare-change.service`) that runs
+`podman compose up -d broker`, then `podman compose up -d spare-change`, so the
+broker starts before the dispatcher. `compose.yaml` stays the only definition
+of the services, secrets and volumes. The unit is rendered from
+`host/systemd/spare-change.service.in` by `scripts/autostart.sh`, which writes
+only `~/.config/systemd/user/spare-change.service`, runs
+`systemctl --user daemon-reload` and `enable`, and never uses sudo.
+
+1. Run `make autostart-install` from this checkout (the unit records its
+   path; run it again if the checkout moves).
+2. Run `loginctl enable-linger`. Without linger, the user manager, and so the
+   unit, starts only when you log in. Enabling linger for your own user is
+   expected to need no sudo (the polkit action `set-self-linger` allows it
+   by default on this host); if it asks for authentication, use
+   `sudo loginctl enable-linger "$USER"`. The script never changes linger.
+3. `make autostart-install` only enables the unit. Start the containers as
+   usual (`make up`) or run `systemctl --user start spare-change.service`;
+   the next boot starts them by itself.
+
+Check it:
+
+```sh
+make autostart-status
+loginctl show-user "$USER" -p Linger
+journalctl --user -u spare-change.service -b
+```
+
+The unit's journal holds only the start and stop of the compose commands; the
+container logs stay in `make logs` and `make broker-logs`. The unit does not
+get in the way of the usual workflow: after `make build`, `make restart` still
+recreates the containers, and the next boot starts whatever the current image
+is. The unit's stop action is `podman compose stop`, so containers stay
+defined across a shutdown.
+
+Undo it with `make autostart-uninstall` (disables and removes the unit;
+running containers are left alone, `make down` stops them). To turn linger off
+again, run `loginctl disable-linger`.
+
 ## config.toml walkthrough
 
 The file is committed and mounted read-only at
@@ -752,6 +793,7 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | Make target | Runs |
 | --- | --- |
 | `make up`, `down`, `restart`, `logs` | compose lifecycle (`up` also creates the host dirs, via `make host-dir`) |
+| `make autostart-install`, `autostart-uninstall`, `autostart-status` | enable, remove and inspect the start-on-boot systemd user unit (see "Start on boot") |
 | `make build`, `fetch-claude` | fetch the pinned Claude Code binary into the host cache if needed, then build the image from it (see "Building the image") |
 | `make status` | `spare-change status`: config (secrets shown only as set/unset), usage, decision with reasons, agent state, triage progress |
 | `make tick` | `spare-change dispatch --once`, one tick now |
@@ -1022,6 +1064,7 @@ be read and run outside Actions:
 | --- | --- |
 | `lint` | `scripts/ci-dev.sh lint`: builds the Containerfile `dev` stage with docker, then `ruff check` and `ruff format --check` with no network. |
 | `test` | `scripts/ci-dev.sh test`: the same image, `pytest` with no network. The `dev` stage does not use the Claude Code binary, so CI never downloads it. |
+| `lint` also | `scripts/test-autostart.sh`: renders the boot unit and checks it with `systemd-analyze --user verify`. |
 | `shellcheck` | `scripts/ci-shellcheck.sh`: shellcheck on the shell scripts. |
 | `gitleaks` | `scripts/ci-gitleaks.sh`: `scripts/gitleaks.sh history` with docker, using the image pinned by digest, over the full history. |
 
@@ -1101,7 +1144,7 @@ For readers who know pip but not uv:
   the PATH snippet for shells.
 - `scripts/`: owner-side helper scripts called by the Makefile.
 - `host/`: scripts that run on the host, not in the container
-  (`statusline-recorder.sh`).
+  (`statusline-recorder.sh`); `host/systemd/` holds the boot unit template.
 - `skills/spare-change-triage/SKILL.md`: the agent's instructions.
 - `config.toml`, `.env.example`, `Containerfile`, `compose.yaml`, `Makefile`.
 - `claude.version`: the pinned Claude Code version and sha256.
