@@ -31,8 +31,10 @@ services:
       # Quota recorded by host/statusline-recorder.sh. `make up` creates the dir.
       - ${HOME}/.local/state/spare-change/host-usage:/var/lib/spare-change/host-usage:ro,z
       # The dispatcher's status file, read by the recorder on the host. The
-      # only host dir the container writes to; `make up` creates it.
-      - ${HOME}/.local/state/spare-change/dispatcher:/var/lib/spare-change/dispatcher:rw,z
+      # only host dir the container writes to; `make up` creates it. U: podman
+      # chowns it to the container user (a subordinate uid under rootless
+      # podman), so that user can write it; it stays mode 0755.
+      - ${HOME}/.local/state/spare-change/dispatcher:/var/lib/spare-change/dispatcher:rw,z,U
 
   broker:
     image: localhost/spare-change:latest

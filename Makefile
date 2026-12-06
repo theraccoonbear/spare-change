@@ -47,12 +47,13 @@ setup: host-dir ## Create .env from .env.example if absent, then build the image
 	@test -f .env || cp .env.example .env
 	$(MAKE) build
 
-# DISPATCHER_DIR is mode 0777: rootless podman maps the container user to a
-# subordinate uid, which cannot write a dir owned by the host user. It holds
-# only the status file; keep ~/.local/state private (mode 700).
+# DISPATCHER_DIR is created mode 0755. compose mounts it with :U, so podman
+# chowns it to the container user's (subordinate) uid at each start; 0755
+# keeps it traversable for the host user, who reads the 0644 status file.
+# 0700 would lock the host user out. Once chowned it is left as it is.
 host-dir: ## Create the host dirs compose mounts (host usage read-only, dispatcher status rw)
-	@mkdir -p $(HOST_USAGE_DIR) $(DISPATCHER_DIR)
-	@chmod 0777 $(DISPATCHER_DIR)
+	@mkdir -p $(HOST_USAGE_DIR)
+	@test -d $(DISPATCHER_DIR) || mkdir -p -m 0755 $(DISPATCHER_DIR)
 
 fetch-claude: ## Download the pinned Claude Code binary to the host cache (once per version)
 	scripts/fetch-claude.sh

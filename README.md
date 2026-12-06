@@ -520,7 +520,7 @@ status line while the dispatcher reports that `config.toml` does not load.
 The channel is one small file the dispatcher writes on every tick (and at
 startup, also when it exits on a bad file):
 `~/.local/state/spare-change/dispatcher/dispatcher-status.json`, mounted
-`:rw,z` at `/var/lib/spare-change/dispatcher` (env
+`:rw,z,U` at `/var/lib/spare-change/dispatcher` (env
 `SPARE_CHANGE_DISPATCHER_STATUS` in `compose.yaml` names the file). It is the
 only host dir the container writes to; the host usage dir stays read-only.
 
@@ -532,9 +532,12 @@ only host dir the container writes to; the host usage dir stays read-only.
 the `error` event show it), `since` when the config became invalid; with a
 valid config both are `null`. Nothing else is written. The file is mode 644,
 written atomically. `make host-dir` (run by `make up`) creates the dir with
-mode 0777, because rootless podman maps the container user to a subordinate
-uid that cannot write a dir owned by the host user; it holds only this file,
-so keep `~/.local/state` private (mode 700).
+mode 0755. Rootless podman maps the container user to a subordinate uid that
+cannot write a dir owned by the host user, so the mount has `U`: podman
+chowns the dir (and its contents) to that uid when the container starts. The
+mode stays 0755, so the host user can still read the file; with 0700 it could
+not. To delete the dir or the file from the host afterwards, use
+`podman unshare rm -r ~/.local/state/spare-change/dispatcher`.
 
 On each render the recorder reads the file with one `jq` call. When
 `config_ok` is false it shows the warning, with ` (stale)` added if
