@@ -55,3 +55,25 @@ Branches are named `<type>/<short-descriptive-slug>-<issue>`.
 Every branch maps to an issue; file one first if none exists. This applies to
 people and to the agent's future draft-PR branches. It is documentation only
 for now and is not enforced in code.
+
+## Testing instructions in PRs
+
+Every PR description has a **Testing** section (the PR template provides it)
+with exact steps a person runs to try the change by hand:
+
+```
+git fetch origin && git checkout <branch>
+<command> <flags...>          # expected: <what you should see>
+...
+# back to normal:
+git checkout main && <restore commands>
+```
+
+- Start from a clean checkout of the branch.
+- Every step is an exact command, not prose such as "run the tests".
+- Each step states the expected result.
+- Mark any step that changes the live system (rebuilding or recreating the
+  running containers, posting to GitHub, enabling units) and give the exact
+  restore steps.
+- Prefer safe options: dry runs, scratch directories, `make -n`.
+- Note anything that cannot be tested on the author's machine and why.
