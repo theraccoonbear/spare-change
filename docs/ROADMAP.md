@@ -68,8 +68,9 @@ read-only mounts or volume reads in one direction.
 - First piece done: held runs (`agent create --hold`, see README "Held
   runs"). The agent's drafts and suggested labels wait as status `held`;
   `spare-change task post` is the owner's approve action. Still to come: a
-  list of held items, edit and discard, and creating missing labels on
-  approval.
+  list of held items, edit and discard. Missing suggested labels are not
+  created: the only label the system creates is the attribution label
+  (`autonomy.attribution_label`), on the owner path.
 
 ## Comment mode, first live run
 

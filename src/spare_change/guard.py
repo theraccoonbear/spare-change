@@ -21,6 +21,13 @@ The rules are data: GH_READ, GH_WRITES, GH_NEVER, API_WRITES, API_NEVER and
 the git tables below. Write commands also have a flag allow list, so an
 unknown flag is denied rather than passed through.
 
+Labels: agents never create labels in any mode. `gh label create` and
+`gh label clone` are on the never list, non-GET `gh api` calls to label
+endpoints are not on API_WRITES, and adding a label the repo lacks (issue
+edit --add-label, pr create --label, pr edit --add-label) is denied. The one
+label the system creates is autonomy.attribution_label, on the owner path
+(spare_change.post), outside the agent's reach.
+
 Hold mode: when the identity is held (the broker sets SPARE_CHANGE_HOLD_WRITES=1
 in the evaluation context), every GitHub write (gh write commands and non-GET
 gh api calls) is denied before any other check, so the agent's drafts wait for
@@ -52,6 +59,9 @@ DENIED_EXIT = 3
 # args carry no secrets, and the whole call is needed to diagnose a denial).
 GIT_ARGS_LOG_MAX = 4096
 
+# How many labels the labels_exist check reads (gh label list --limit).
+LABEL_LIST_LIMIT = 500
+
 # Env var that puts the agent in hold mode: GitHub writes are held for review.
 HOLD_ENV = "SPARE_CHANGE_HOLD_WRITES"
 
@@ -73,6 +83,7 @@ NETWORK_CHECKS = {
     "daily_pr_limit",
     "own_draft_pr",
     "own_triage_comment",
+    "labels_exist",
 }
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
@@ -131,6 +142,11 @@ GH_NEVER: dict[tuple[str, str | None], str] = {
     ("issue", "transfer"): "transferring issues is never allowed",
     ("label", "delete"): "deleting labels is never allowed",
     ("label", "edit"): "editing labels is never allowed",
+    ("label", "create"): (
+        "creating labels is never allowed for agents; use labels that already exist and"
+        " raise missing ones in the report"
+    ),
+    ("label", "clone"): "copying labels between repos is never allowed",
     ("repo", "delete"): "deleting repos is never allowed",
     ("repo", "edit"): "editing repo settings (including auto-merge) is never allowed",
     ("repo", "archive"): "archiving repos is never allowed",
@@ -169,7 +185,7 @@ class WriteSpec:
     flags: dict[str, tuple[str, bool]]
     # issue: issue numbers or URLs (one, or several with many=True)
     # pr: one PR number or URL; pr?: optional (gh uses the current branch)
-    # name: exactly one name (labels); none: no positional arguments
+    # none: no positional arguments
     target: str
     checks: tuple[str, ...] = ()
     many: bool = False
@@ -184,7 +200,7 @@ GH_WRITES: dict[tuple[str, str], WriteSpec] = {
         "comment",
         _flags(*_LABEL_F, _TITLE_F, *_BODY_F, _REPO_F),
         "issue",
-        checks=("is_issue", "opt_in_label"),
+        checks=("is_issue", "opt_in_label", "labels_exist"),
         many=True,
     ),
     ("issue", "close"): WriteSpec(
@@ -198,12 +214,6 @@ GH_WRITES: dict[tuple[str, str], WriteSpec] = {
         "issue",
         checks=("is_issue", "close_reason"),
     ),
-    ("label", "create"): WriteSpec(
-        "comment",
-        _flags(("-c", "--color", True), ("-d", "--description", True), _REPO_F),
-        "name",
-        checks=("opt_in_label",),
-    ),
     # draft-pr mode: own draft PRs only
     ("pr", "comment"): WriteSpec(
         "draft-pr", _flags(*_BODY_F, _REPO_F), "pr", checks=("own_draft_pr",)
@@ -212,7 +222,7 @@ GH_WRITES: dict[tuple[str, str], WriteSpec] = {
         "draft-pr",
         _flags(_TITLE_F, *_BODY_F, *_LABEL_F, ("-B", "--base", True), _REPO_F),
         "pr?",
-        checks=("own_draft_pr",),
+        checks=("own_draft_pr", "labels_exist"),
     ),
     ("pr", "create"): WriteSpec(
         "draft-pr",
@@ -230,7 +240,7 @@ GH_WRITES: dict[tuple[str, str], WriteSpec] = {
             _REPO_F,
         ),
         "none",
-        checks=("require_draft", "open_draft_limit", "daily_pr_limit"),
+        checks=("require_draft", "labels_exist", "open_draft_limit", "daily_pr_limit"),
     ),
 }
 
@@ -476,10 +486,27 @@ def _check(name: str, call: Call, ctx: Context) -> str | None:
         rc = cfg.repo(repo)
         optin = (rc.label if rc else "agent-ok").lower()
         names = _label_values(call.flags, "add-label", "remove-label")
-        if call.label == "gh label create":
-            names = call.pos[:1]
         if any(n.lower() == optin for n in names):
             return f"the opt-in label '{optin}' is the owner's to add or remove"
+        return None
+    if name == "labels_exist":
+        # Agents never create labels. Adding a label the repo lacks is denied
+        # here, whatever gh or the API would do with an unknown name.
+        names = _label_values(call.flags, "add-label", "label")
+        if not names:
+            return None
+        argv = ["label", "list", "-R", repo, "--limit", str(LABEL_LIST_LIMIT), "--json", "name"]
+        try:
+            data = _gh_json(ctx, argv) or []
+            existing = {str(x["name"]).lower() for x in data}
+        except (RuntimeError, KeyError, TypeError):
+            return f"cannot confirm that the labels exist in {repo}"
+        missing = [n for n in names if n.lower() not in existing]
+        if missing:
+            return (
+                f"label {', '.join(repr(n) for n in missing)} does not exist in {repo};"
+                " agents never create labels"
+            )
         return None
     if name == "close_reason":
         comment = _last(call.flags, "comment")
@@ -635,15 +662,13 @@ def _mode_denial(label: str, need: str, repo: str, ctx: Context) -> Verdict | No
 
 
 def _one_issue_denial(label: str, repo: str, numbers: list[int], target: str, ctx: Context):
-    """A one-issue identity may write only to its issue (labels: its repo)."""
+    """A one-issue identity may write only to its issue."""
     if ctx.only_issue is None:
         return None
     want_repo, want_n = ctx.only_issue
     msg = f"{label}: this agent may write only to {want_repo}#{want_n}"
     if repo.lower() != want_repo.lower():
         return Verdict(False, msg, ctx.cfg.effective_mode(repo), repo)
-    if target == "name":
-        return None
     if target != "issue" or not numbers or any(n != want_n for n in numbers):
         return Verdict(False, msg, ctx.cfg.effective_mode(repo), repo)
     return None
@@ -680,9 +705,6 @@ def _resolve_targets(
                 numbers.append(int(p.lstrip("#")))
             else:
                 return None, [], f"{label}: cannot read target '{p}'; use a number or URL"
-    elif spec.target == "name":
-        if len(pos) != 1:
-            return None, [], f"{label} needs exactly one name"
     elif pos:
         return None, [], f"{label} takes no positional arguments"
     if len(url_repos) > 1:

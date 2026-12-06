@@ -55,11 +55,12 @@ Numbered questions, or "None".
 One concrete next action.
 """
 
-COMMENT_TEMPLATE = """\
-{marker}
-**Automated triage** by the repo owner's Spare Change agent. The owner reviews
-it; it may be wrong.
-
+# The bot tag line (one line in the template) is split here for line length.
+COMMENT_TEMPLATE = (
+    "{marker}\n"
+    "🤖 **Automated triage** by the repo owner's Spare Change agent."
+    " The owner reviews it; it may be wrong.\n"
+    """
 - **Type:** bug, feature, chore or question
 - **Area:** files or features involved
 - **Reproducibility:** one line
@@ -72,6 +73,7 @@ it; it may be wrong.
 
 <sub>Triaged {date}. Re-triage updates this comment.</sub>
 """
+)
 
 RESUME_MESSAGE = (
     "Continue where you left off. Follow the spare-change-triage skill: run"

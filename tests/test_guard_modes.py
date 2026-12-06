@@ -4,6 +4,7 @@ that repo's effective mode."""
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,6 @@ COMMENT_ALLOWED = [
     "issue edit 4 -R {r} --title New --body-file /tmp/b.md",
     "issue close 4 -R {r} --reason not_planned_placeholder -c Duplicate",
     "issue close 4 -R {r} --duplicate-of 2 -c Duplicate",
-    "label create needs-repro -R {r} --color ededed -d Needs",
     "api -X POST repos/{r}/issues/4/comments -f body=hi",
 ]
 
@@ -298,14 +298,106 @@ def test_issue_close(extra, allowed, fragment):
     assert fragment in v.reason
 
 
-def test_label_create():
-    assert check_gh(["label", "create", "needs-repro", "-R", "o/open"], c2()).allowed
-    v = check_gh(["label", "create", "bug", "--force", "-R", "o/open"], c2())
-    assert not v.allowed and "--force is not allowed" in v.reason
-    v = check_gh(["label", "create", "agent-ok", "-R", "o/open"], c2())
-    assert not v.allowed and "opt-in label" in v.reason
-    v = check_gh(["label", "create", "x", "-R", "o/closed"], c2())
-    assert not v.allowed and "effective mode for o/closed is triage" in v.reason
+# --- labels: agents never create them, in any mode ---------------------------------
+
+LABEL_CREATES = [
+    ["label", "create", "needs-repro", "-R", "o/open"],
+    ["label", "create", "needs-repro", "-R", "o/open", "--color", "ededed", "-d", "x"],
+    ["label", "create", "bug", "--force", "-R", "o/open"],
+    ["label", "create", "spare-change", "-R", "o/open"],
+    ["label", "create", "x", "-R", "o/closed"],
+    ["label", "create", "x"],
+    ["label", "clone", "o/closed", "-R", "o/open"],
+    ["label", "clone", "o/closed", "-R", "o/open", "--force"],
+]
+
+LABEL_API_WRITES = [
+    ["api", "-X", "POST", "repos/o/open/labels", "-f", "name=x", "-f", "color=ededed"],
+    ["api", "repos/o/open/labels", "-f", "name=x"],
+    ["api", "--input", "l.json", "repos/o/open/labels"],
+    ["api", "-X", "PATCH", "repos/o/open/labels/bug", "-f", "new_name=x"],
+    ["api", "-X", "DELETE", "repos/o/open/labels/bug"],
+    ["api", "-X", "POST", "repos/o/open/issues/1/labels", "-f", "labels[]=new-one"],
+    ["api", "repos/o/open/issues/1/labels", "-f", "labels[]=new-one"],
+    ["api", "-X", "PUT", "repos/o/open/issues/1/labels", "-f", "labels[]=new-one"],
+    ["api", "-X", "PATCH", "repos/o/open/issues/1", "-f", "labels[]=new-one"],
+    ["api", "-X", "POST", "repos/o/open/issues", "-f", "title=x", "-f", "labels[]=new"],
+    ["api", "-X", "POST", "repos/{owner}/{repo}/issues/1/labels", "-f", "labels[]=n"],
+    ["api", "-X", "POST", "https://api.github.com/repos/o/open/labels", "-f", "name=x"],
+    ["api", "-X", "POST", "repos/o/open/pulls/1/labels", "-f", "labels[]=x"],
+]
+
+LABEL_CFGS = {
+    mode: parse_config({"autonomy": {"mode": mode}, "repos": [{"name": "o/open", "mode": mode}]})
+    for mode in ("triage", "comment", "draft-pr")
+}
+
+
+def _label_contexts():
+    for mode, cfg in LABEL_CFGS.items():
+        yield mode, ctx(cfg=cfg, runner=FakeRunner(remote="https://github.com/o/open"))
+        held = ctx(cfg=cfg, runner=FakeRunner(remote=None), env=HOLD)
+        yield f"{mode}-held", held
+        ro = ctx(cfg=cfg, runner=FakeRunner(remote=None))
+        ro.read_only = True
+        yield f"{mode}-read-only", ro
+        one = ctx(cfg=cfg, runner=FakeRunner(remote=None))
+        one.only_issue = ("o/open", 1)
+        yield f"{mode}-one-issue", one
+
+
+@pytest.mark.parametrize("args", LABEL_CREATES)
+def test_label_create_never_allowed_in_any_mode(args):
+    for name, c in _label_contexts():
+        v = check_gh(args, c)
+        assert not v.allowed, (name, args)
+        assert "never allowed" in v.reason, (name, v.reason)
+        assert not c.runner.calls, (name, "a never-allowed call must not reach GitHub")
+
+
+@pytest.mark.parametrize("args", LABEL_API_WRITES)
+def test_label_api_writes_denied_in_any_mode(args):
+    for name, c in _label_contexts():
+        v = check_gh(args, c)
+        assert not v.allowed, (name, args, v.reason)
+
+
+def test_add_label_must_exist():
+    runner = FakeRunner(remote=None, labels=("bug", "Docs"))
+    v = check_gh(
+        ["issue", "edit", "1", "-R", "o/open", "--add-label", "bug,docs"], c2(runner=runner)
+    )
+    assert v.allowed, v.reason
+    v = check_gh(["issue", "edit", "1", "-R", "o/open", "--add-label", "bug,new-one"], c2())
+    assert not v.allowed
+    assert "label 'new-one' does not exist in o/open; agents never create labels" in v.reason
+    v = check_gh(["issue", "edit", "1", "-R", "o/open", "--remove-label", "gone"], c2())
+    assert v.allowed, v.reason
+
+
+def test_add_label_unreadable_label_list_denied():
+    class Failing(FakeRunner):
+        def __call__(self, argv):
+            if argv[1:3] == ["label", "list"]:
+                self.calls.append(argv)
+                return subprocess.CompletedProcess(argv, 1, "", "boom")
+            return super().__call__(argv)
+
+    v = check_gh(["issue", "edit", "1", "-R", "o/open", "--add-label", "bug"], c2(runner=Failing()))
+    assert not v.allowed
+    assert "cannot confirm that the labels exist" in v.reason
+
+
+def test_pr_labels_must_exist():
+    cfg = LABEL_CFGS["draft-pr"]
+    runner = FakeRunner(remote=None, prs={"view": {"isDraft": True, "author": {"login": "me"}}})
+    c = ctx(cfg=cfg, runner=runner)
+    v = check_gh(["pr", "create", "--draft", "-t", "x", "-R", "o/open", "-l", "nope"], c)
+    assert not v.allowed and "'nope' does not exist" in v.reason
+    v = check_gh(["pr", "edit", "2", "-R", "o/open", "--add-label", "nope"], c)
+    assert not v.allowed and "'nope' does not exist" in v.reason
+    v = check_gh(["pr", "edit", "2", "-R", "o/open", "--add-label", "bug"], c)
+    assert v.allowed, v.reason
 
 
 def test_pr_comment_denied_in_comment_mode():
@@ -444,7 +536,6 @@ HELD_WRITES = [
     ["issue", "comment", "6", "-R", EXPR, "--body-file", "/tmp/c.md"],
     ["issue", "edit", "6", "-R", EXPR, "--add-label", "enhancement"],
     ["issue", "close", "6", "-R", EXPR, "--reason", "not planned", "-c", "x"],
-    ["label", "create", "x", "-R", EXPR],
     ["api", "-X", "POST", f"repos/{EXPR}/issues/6/comments", "-f", "body=hi"],
     ["api", "-X", "PATCH", f"repos/{EXPR}/issues/comments/5", "-F", "body=@c.md"],
     ["api", f"repos/{EXPR}/issues/6/comments", "-f", "body=hi"],

@@ -83,7 +83,10 @@ technical stops it). Unknown keys are errors, so typos do not pass silently.
   existed, so leaving it out changes nothing. See "Harness interfaces".
 - `[autonomy]`: `mode` is the global ceiling, `triage` < `comment` <
   `draft-pr`; `max_open_draft_prs` and `max_new_prs_per_day` apply in
-  draft-pr mode.
+  draft-pr mode; `attribution_label` (default `"spare-change"`, `""` turns
+  it off) is the label the owner path adds to every issue it posts on (see
+  "Bot tag and attribution label"). It may not be a repo's opt-in label, and
+  at most 50 characters with no comma.
 - `[method]`: `model` is passed to Claude Code as `-- --model MODEL` when the
   agent is created; `require_repro` and `one_issue_at_a_time`.
 - `[[repos]]`: `name`, `label` (the opt-in label for later draft-PR work),
@@ -113,14 +116,16 @@ for that mode.
 | Mode | Allows | Fine-grained token permissions |
 | --- | --- | --- |
 | `triage` | Reads only: `gh issue list/view`, `pr list/view`, `repo view/clone`, `label list`, `auth status`, `gh api` GET to api.github.com. git: anything local, and clones and fetches over plain https (no credentials). Reports stay local. | Contents: read, Issues: read, Metadata: read, Pull requests: read |
-| `comment` | On that repo's issues only: `gh issue comment` (no `--edit-last`); editing the agent's own marked triage comment through `gh api -X PATCH .../issues/comments/ID`; `gh issue edit` with `--add-label`, `--remove-label`, `--title`, `--body`; `gh issue close` with a comment and `--reason "not planned"` or `--duplicate-of N` (same repo); `gh label create` without `--force`. Never on PRs, never the opt-in label. | Issues: read and write (plus the triage permissions) |
-| `draft-pr` | Also: push agent branches (not supported yet: `git push` is always denied until pushes go through the broker, see `docs/ROADMAP.md`); `gh pr create --draft` within `max_open_draft_prs` and `max_new_prs_per_day`; `gh pr edit` and `gh pr comment` on the agent's own draft PRs only. | Contents: read and write, Pull requests: read and write (plus the comment permissions) |
+| `comment` | On that repo's issues only: `gh issue comment` (no `--edit-last`); editing the agent's own marked triage comment through `gh api -X PATCH .../issues/comments/ID`; `gh issue edit` with `--add-label` (labels that already exist in the repo only), `--remove-label`, `--title`, `--body`; `gh issue close` with a comment and `--reason "not planned"` or `--duplicate-of N` (same repo). Never on PRs, never the opt-in label, never creating labels. | Issues: read and write (plus the triage permissions) |
+| `draft-pr` | Also: push agent branches (not supported yet: `git push` is always denied until pushes go through the broker, see `docs/ROADMAP.md`); `gh pr create --draft` within `max_open_draft_prs` and `max_new_prs_per_day`; `gh pr edit` and `gh pr comment` on the agent's own draft PRs only. Labels on PRs (`--label`, `--add-label`) must already exist. | Contents: read and write, Pull requests: read and write (plus the comment permissions) |
 
 Never allowed in any mode: non-draft PRs, `gh pr ready`, `gh pr merge`
 (including `--auto`), enabling auto-merge, pushing to the default branch,
-force-push, deleting branches, issues, labels or repos, changing repo
-settings, branch protection or rulesets, `gh api graphql`, releases,
-secrets and workflows.
+force-push, deleting branches, issues, labels or repos, creating, editing or
+copying labels (`gh label create`, `gh label edit`, `gh label clone`, label
+writes through `gh api`), changing repo settings, branch protection or
+rulesets, `gh api graphql`, releases, secrets and workflows. See "Labels:
+agents never create them".
 
 Closing issues: allowed in comment mode only through `gh issue close` with a
 comment and either reason "not planned" or `--duplicate-of N` (an issue in the
@@ -143,9 +148,9 @@ For a limit enforced by GitHub itself, use one token per permission level
 and restrict each to the repos at that level; this is not set up.
 
 The permission names above follow GitHub's fine-grained token settings.
-That creating and applying labels needs Issues write (and no separate
-permission) is taken from GitHub's documentation and has not been tested
-against these repos.
+That applying labels, and the owner path's one label creation (the
+attribution label), need Issues write (and no separate permission) is taken
+from GitHub's documentation and has not been tested against these repos.
 
 ### Draft PRs only
 
@@ -459,12 +464,13 @@ open questions for the owner, and a suggested next step. `make triage-report`
 lists them.
 
 In comment mode the agent also posts a short triage comment on the issue,
-marked as an automated triage by the owner's agent and starting with the
-hidden marker `<!-- spare-change:triage v1 -->`. There is at most one per
-issue: on re-triage the agent finds its earlier comment by the marker and
-edits it in place. It applies suggested labels that already exist in the
-repo, and creates a label only when the report suggests one the repo lacks.
-The comment draft is kept next to the report as `<number>.comment.md`.
+starting with the hidden marker `<!-- spare-change:triage v1 -->` and then
+the visible bot tag (see "Bot tag and attribution label"). There is at most
+one per issue: on re-triage the agent finds its earlier comment by the marker
+and edits it in place. It applies suggested labels that already exist in the
+repo and never creates labels; a missing label goes under "Open questions for
+the owner" in the report. The comment draft is kept next to the report as
+`<number>.comment.md`.
 
 ### Held runs (one issue, writes held for review)
 
@@ -504,14 +510,59 @@ make post REPO=theraccoonbear/exprforge ISSUE=6
 That runs `spare-change task post` inside the broker container (the owner
 path; it refuses to run anywhere else). It checks every gh call against the
 guard, so the normal comment-mode rules apply, and runs gh directly there. It
-updates the earlier marked triage comment by the token user, or posts a new
-one, from `comment_path`; adds the suggested labels that exist in the repo
-and are not on the issue yet (never the opt-in label, and it never creates
-labels); records the comment URL with status `done`; and emits
-`issue.commented`, `issue.labeled` and `task.posted` with source `owner`.
+makes sure the comment starts with the bot tag; updates the earlier marked
+triage comment by the token user, or posts a new one; adds the suggested
+labels that exist in the repo and are not on the issue yet (never the opt-in
+label, and it never creates a suggested label), plus the attribution label;
+records the comment URL with status `done`; and emits `issue.commented`,
+`issue.labeled` and `task.posted` with source `owner` (and `label.created`
+the one time it creates the attribution label in a repo).
 Suggested labels already on the issue are skipped and recorded as
 `labels_already_present` (in the output, the task record and the
 `task.posted` event), not reported as added.
+
+`make post` posts one issue per call: it needs both `REPO` and `ISSUE`, and
+`task post` acts only on that issue's record, which must have status
+`held`. There is no per-repo or post-all mode; to post every held draft of
+a repo, call it once per held issue.
+
+### Bot tag and attribution label
+
+Every posted triage comment says, as its first visible line (right after the
+hidden marker):
+
+> 🤖 **Automated triage** by the repo owner's Spare Change agent. The owner reviews it; it may be wrong.
+
+This is the first line of `templates/triage-comment.md`, so new drafts carry
+it. Drafts written before it (with the old two-line header, starting
+`**Automated triage** by the repo owner's ...`) are fixed at post time:
+`task post` replaces the old header with the tag (whatever its line
+wrapping), keeps a draft that already has the tag as it is, and puts the tag
+in front of the first visible line of a draft that has neither. The draft
+file is not changed; a changed body is posted from a private temporary copy.
+The output says `bot tag replaced` or `bot tag added` when that happened, and
+the task record keeps `bot_tag` (`kept`, `replaced` or `added`).
+
+`task post` also adds `autonomy.attribution_label` (default
+`spare-change`) to every issue it posts on, in the same `gh issue edit
+--add-label` call as the suggested labels; it is skipped (recorded as
+already present) when the issue has it. If the repo has no label of that
+name (compared without case), `task post` first creates exactly that label,
+once:
+
+```
+gh label create spare-change -R OWNER/REPO --color ededed --description "Triaged by the Spare Change agent"
+```
+
+This runs through the same broker-side runner and token as the rest of
+`task post`. It is the only label the system ever creates: the guard denies
+`gh label create` to every caller, so this one owner-path call runs gh with
+a fixed argv instead of going through the guard, and the name can only come
+from the config. Suggested labels keep their rules: they must already exist,
+and the opt-in label is never added. A failed creation is reported as
+`labels not applied`, leaves the issue `held` and adds no labels; the
+comment is already posted, and running `make post` again updates it in
+place. Set `attribution_label = ""` to turn this off.
 
 ## Event log
 
@@ -523,6 +574,7 @@ heartbeat), `dispatcher.started`, `dispatcher.stopped`, `agent.created`,
 (with the report path, status `done` or `held`, and whether a comment was
 posted), `task.posted` (the owner posted a held draft), `issue.commented`
 (comment URL, created or updated), `issue.labeled`, `issue.closed`,
+`label.created` (the owner path created the attribution label),
 `guard.denied` (local git guard and the owner path), `broker.allowed` and
 `broker.denied` (every gh decision in the broker, with the agent name),
 `broker.registered`, `broker.revoked`, `token.expiring` and `error`. Anything that looks like
@@ -715,11 +767,12 @@ and agents) has no GitHub token.
   than api.github.com is denied.
 - Write commands have a flag allow list, so an unknown flag is denied, and
   extra checks: the target is an issue and not a PR (one read-only
-  `gh api` call), the opt-in label is never added, removed or created,
-  closing needs a comment and reason "not planned", and only a comment that
+  `gh api` call), the opt-in label is never added or removed, a label
+  being added must already exist, closing needs a comment and reason "not planned", and only a comment that
   already carries the marker and was written by the token user may be
   edited, keeping the marker. `gh auth token` and `gh auth status
   --show-token` are denied.
+- Labels: see the next section.
 - The wrappers are first on PATH for login and interactive shells and for the
   agent (set with `--env PATH=...` at create). The dispatcher process itself
   does not use them, because mngr needs plain git. Calling `/usr/bin/gh`
@@ -728,6 +781,39 @@ and agents) has no GitHub token.
   The Claude token is passed to mngr by name only (`--pass-env`); see
   "Secrets" for where it is stored and who can read it.
 - `dry_run` defaults to true. The config and skill are mounted read-only.
+
+### Labels: agents never create them
+
+No agent may create a label, in any mode, held or not, read-only or
+one-issue. Every path an agent has to GitHub goes through the broker's
+guard, and:
+
+- `gh label create` and `gh label clone` are on `GH_NEVER`, checked before
+  mode, hold or repo, so they are denied everywhere with nothing sent to
+  GitHub. `gh label edit` and `gh label delete` already were.
+- `gh api`: every non-GET call must match `API_WRITES`, which has two
+  entries (POST `repos/O/R/issues/N/comments`, PATCH
+  `repos/O/R/issues/comments/ID`). So POST `repos/O/R/labels`, PATCH or
+  DELETE `repos/O/R/labels/NAME`, POST or PUT `repos/O/R/issues/N/labels`,
+  PATCH `repos/O/R/issues/N` (a `labels` field) and POST `repos/O/R/issues`
+  are all denied in every mode, including draft-pr. GitHub's REST
+  issue-labels endpoint may create a label it does not know; that is not
+  verified here, and does not matter, because agents cannot call it.
+  `gh api graphql` (where `createLabel` lives) is denied, as are
+  method-override headers, encoded or relative path segments and hosts
+  other than api.github.com.
+- Commands that take label names check them against `gh label list` first:
+  `gh issue edit --add-label`, `gh pr create --label` and `gh pr edit
+  --add-label` are denied when a named label does not exist in the repo
+  (and when the list cannot be read), whatever gh itself would do with an
+  unknown name. `gh issue create` and other label-taking commands are not on
+  the allow list.
+- The skill tells the agent to raise a missing label as an open question
+  for the owner.
+
+The only label the system creates is the attribution label, on the owner
+path (see "Bot tag and attribution label"), which runs in the broker
+container and is not reachable through the broker socket.
 
 ## Limits
 

@@ -164,6 +164,19 @@ class AutonomyConfig(_Strict):
     mode: Mode = "triage"
     max_open_draft_prs: int = Field(3, ge=0)
     max_new_prs_per_day: int = Field(2, ge=0)
+    # Label the owner path (`task post`) adds to every issue it posts on, and
+    # creates once per repo if missing. "" disables it.
+    attribution_label: str = "spare-change"
+
+    @field_validator("attribution_label")
+    @classmethod
+    def _attribution_label(cls, v: str) -> str:
+        if v and (v != v.strip() or "," in v or len(v) > 50 or not v.isprintable()):
+            raise ValueError(
+                "attribution_label must be at most 50 printable characters, with no comma"
+                " and no leading or trailing spaces"
+            )
+        return v
 
 
 class MethodConfig(_Strict):
@@ -230,6 +243,12 @@ class Config(_Strict):
             if key in seen:
                 raise ValueError(f"repo {repo.name} is listed more than once")
             seen.add(key)
+            attribution = self.autonomy.attribution_label
+            if attribution and attribution.lower() == repo.label.lower():
+                raise ValueError(
+                    f"autonomy.attribution_label '{attribution}' is repo {repo.name}'s"
+                    " opt-in label; the opt-in label is the owner's"
+                )
         # autonomy.mode is a global ceiling, so it may exceed a repo's max_mode:
         # the effective mode min(autonomy.mode, repo.mode) never does, because
         # repo.mode <= repo.max_mode is checked per repo.

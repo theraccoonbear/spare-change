@@ -90,8 +90,8 @@ host_usage_file = "/var/lib/spare-change/host-usage/latest.json"
 # min(autonomy.mode, repo mode); repos not listed below are read-only.
 #   "triage"    read only; triage reports stay local
 #   "comment"   also, on that repo's issues only: one triage comment per issue,
-#               labels, title and body edits, closing as not planned or
-#               duplicate with a comment, and creating a missing suggested label
+#               adding existing labels, title and body edits, closing as not
+#               planned or duplicate with a comment. Agents never create labels.
 #   "draft-pr"  also push agent branches and open draft PRs (never ready,
 #               merged or auto-merged)
 # See the mode table in README. [guard]
@@ -101,6 +101,10 @@ mode = "comment"
 max_open_draft_prs = 3
 # draft-pr mode: at most this many new PRs per UTC day. [guard]
 max_new_prs_per_day = 2
+# Label the owner path (`make post`) adds to every issue it posts on. It is the
+# only label the system ever creates: once per repo, when missing. "" turns it
+# off; it must not be a repo's opt-in label. Default "spare-change". [owner path]
+# attribution_label = "spare-change"
 
 [method]
 # Claude Code model, passed as `-- --model MODEL` on `spare-change agent create`.

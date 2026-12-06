@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from spare_change import agent, guard, post, tasks
-from spare_change.config import parse_config
+from spare_change.config import ConfigError, parse_config
 from spare_change.guard import REAL, TRIAGE_MARKER
 from test_tasks import FakeGh, issue, write_report
 
@@ -20,21 +21,29 @@ pytestmark = pytest.mark.usefixtures("fixed_clock")
 HOLD = {"SPARE_CHANGE_HOLD_WRITES": "1"}
 ONE = {"SPARE_CHANGE_ONE_ISSUE": "o/c#2"}
 
-CFG = parse_config(
-    {
-        "autonomy": {"mode": "comment"},
-        "repos": [
-            {"name": "o/c", "mode": "comment", "priority": 1},
-            {"name": "o/t", "mode": "triage", "max_mode": "triage", "priority": 2},
-        ],
-    }
+REPOS = [
+    {"name": "o/c", "mode": "comment", "priority": 1},
+    {"name": "o/t", "mode": "triage", "max_mode": "triage", "priority": 2},
+]
+# Most tests here predate the attribution label and switch it off; the
+# attribution tests use ATTR, which keeps the default.
+CFG = parse_config({"autonomy": {"mode": "comment", "attribution_label": ""}, "repos": REPOS})
+ATTR = parse_config({"autonomy": {"mode": "comment"}, "repos": REPOS})
+
+TAGGED = f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n- **Type:** bug\n"
+# The header held drafts were rendered with before the bot tag (as in the files).
+OLD_HEADER = (
+    "**Automated triage** by the repo owner's Spare Change agent. The owner reviews\n"
+    "it; it may be wrong.\n"
 )
+OLD = f"{TRIAGE_MARKER}\n{OLD_HEADER}\n- **Type:** bug\n"
+BARE = f"{TRIAGE_MARKER}\n- **Type:** bug\n"
 
 
 def write_draft(repo="o/c", number=2, body=None):
     path = tasks.comment_path(repo, number)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body if body is not None else f"{TRIAGE_MARKER}\n**Automated triage**\n")
+    path.write_text(body if body is not None else TAGGED)
     return path
 
 
@@ -205,10 +214,18 @@ class FakePostGh:
     """Answers every gh call that `task post` and the guard make."""
 
     def __init__(
-        self, earlier=None, labels=("bug", "Docs", "agent-ok"), login="me", url=True, on_issue=()
+        self,
+        earlier=None,
+        labels=("bug", "Docs", "agent-ok"),
+        login="me",
+        url=True,
+        on_issue=(),
+        create_fails=False,
     ):
         self.earlier = earlier
         self.labels = list(labels)
+        self.create_fails = create_fails
+        self.bodies: list[str] = []
         self.on_issue = list(on_issue)
         self.login = login
         self.url = url
@@ -219,6 +236,12 @@ class FakePostGh:
         a = argv[1:]
         self.calls.append(a)
         out = ""
+        # Keep what each comment write would post (the file may be temporary).
+        for i, tok in enumerate(a):
+            if tok == "--body-file":
+                self.bodies.append(Path(a[i + 1]).read_text(encoding="utf-8"))
+            elif tok.startswith("body=@"):
+                self.bodies.append(Path(tok[6:]).read_text(encoding="utf-8"))
         if a[:2] == ["api", "user"]:
             out = self.login + "\n"
         elif a[0] == "api" and a[1].endswith("/comments") and "--paginate" in a:
@@ -239,6 +262,10 @@ class FakePostGh:
             out = json.dumps({"number": 2})
         elif a[:2] == ["issue", "comment"]:
             out = "https://github.com/o/c/issues/2#issuecomment-99\n" if self.url else ""
+        elif a[:2] == ["label", "create"]:
+            if self.create_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "HTTP 403\n")
+            self.labels.append(a[2])
         elif a[:2] == ["label", "list"]:
             out = json.dumps([{"name": n} for n in self.labels])
         elif a[:2] == ["issue", "edit"]:
@@ -255,14 +282,15 @@ class FakePostGh:
         return [
             c
             for c in self.calls
-            if c[:2] in (["issue", "comment"], ["issue", "edit"]) or "PATCH" in c
+            if c[:2] in (["issue", "comment"], ["issue", "edit"], ["label", "create"])
+            or "PATCH" in c
         ]
 
 
-def held(tmp_path, suggested=("bug", "docs", "missing", "agent-ok")):
+def held(tmp_path, suggested=("bug", "docs", "missing", "agent-ok"), body=None):
     gh = FakeGh({"o/c": [issue(2)]})
     tasks.next_task(CFG, gh, env={**HOLD, **ONE})
-    write_draft()
+    write_draft(body=body)
     tasks.mark_done(
         CFG, "o/c", 2, str(write_report(tmp_path)), suggested_labels=list(suggested), env=HOLD
     )
@@ -395,3 +423,167 @@ def test_post_without_url_records_comment(tmp_path):
 def test_post_triage_repo_refused(tmp_path):
     with pytest.raises(post.PostError, match="posting needs comment"):
         post.post(CFG, "o/t", 5, runner=FakePostGh(), env={})
+
+
+# --- bot tag ---------------------------------------------------------------------------
+
+
+def test_bot_tag_matches_the_template():
+    rendered = tasks.render_comment_template()
+    assert rendered.splitlines()[:2] == [TRIAGE_MARKER, post.BOT_TAG]
+    assert post.BOT_TAG.startswith("\N{ROBOT FACE} **Automated triage**")
+
+
+@pytest.mark.parametrize(
+    "body,want,action",
+    [
+        (TAGGED, TAGGED, "kept"),
+        (OLD, TAGGED, "replaced"),
+        # The old header on one line, or wrapped elsewhere, is still the old header.
+        (
+            f"{TRIAGE_MARKER}\n{' '.join(OLD_HEADER.split())}\n\n- **Type:** bug\n",
+            TAGGED,
+            "replaced",
+        ),
+        (
+            f"{TRIAGE_MARKER}\n\n**Automated triage** by the repo owner's\nSpare Change agent."
+            " The owner reviews it;\nit may be wrong.\n\n- **Type:** bug\n",
+            f"{TRIAGE_MARKER}\n\n{post.BOT_TAG}\n\n- **Type:** bug\n",
+            "replaced",
+        ),
+        (BARE, f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n- **Type:** bug\n", "added"),
+        (
+            f"{TRIAGE_MARKER}\n**Automated triage** of this issue\n",
+            f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n\n**Automated triage** of this issue\n",
+            "added",
+        ),
+        (TRIAGE_MARKER, f"{TRIAGE_MARKER}\n{post.BOT_TAG}\n", "added"),
+    ],
+)
+def test_ensure_bot_tag(body, want, action):
+    assert post.ensure_bot_tag(body) == (want, action)
+
+
+@pytest.mark.parametrize("body,action", [(TAGGED, "kept"), (OLD, "replaced"), (BARE, "added")])
+def test_post_guarantees_the_bot_tag(tmp_path, body, action):
+    held(tmp_path, suggested=(), body=body)
+    gh = FakePostGh()
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["bot_tag"] == action
+    assert len(gh.bodies) == 1
+    posted = gh.bodies[0]
+    assert posted.splitlines()[:2] == [TRIAGE_MARKER, post.BOT_TAG]
+    assert posted.count("Automated triage") == 1
+    assert posted.endswith("- **Type:** bug\n")
+    # The draft is left as the agent wrote it; a changed body is posted from a copy.
+    draft = tasks.comment_path("o/c", 2)
+    assert draft.read_text() == body
+    body_file = gh.writes()[0][gh.writes()[0].index("--body-file") + 1]
+    assert (body_file == str(draft)) is (action == "kept")
+    assert tasks.Store.load()[1]["issues"]["o/c#2"]["bot_tag"] == action
+
+
+def test_post_update_with_old_header_posts_the_tag(tmp_path):
+    held(tmp_path, suggested=(), body=OLD)
+    earlier = {"id": 7, "html_url": "https://github.com/o/c/issues/2#issuecomment-7", "login": "me"}
+    gh = FakePostGh(earlier=earlier)
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert (res["action"], res["bot_tag"]) == ("updated", "replaced")
+    assert gh.bodies == [TAGGED]
+
+
+# --- attribution label -----------------------------------------------------------------
+
+
+def test_attribution_label_default_and_validation():
+    assert ATTR.autonomy.attribution_label == "spare-change"
+    assert CFG.autonomy.attribution_label == ""
+    for bad in ("a,b", " x", "x ", "x" * 51):
+        with pytest.raises(ConfigError, match="attribution_label"):
+            parse_config({"autonomy": {"attribution_label": bad}})
+    with pytest.raises(ConfigError, match="opt-in label"):
+        parse_config({"autonomy": {"attribution_label": "Agent-OK"}, "repos": [{"name": "o/c"}]})
+
+
+def test_post_creates_missing_attribution_label_once(tmp_path, events_lines):
+    held(tmp_path)
+    gh = FakePostGh()
+    res = post.post(ATTR, "o/c", 2, runner=gh, env={})
+    creates = [c for c in gh.calls if c[:2] == ["label", "create"]]
+    assert creates == [
+        [
+            "label", "create", "spare-change", "-R", "o/c", "--color",
+            post.ATTRIBUTION_COLOR, "--description", "Triaged by the Spare Change agent",
+        ]
+    ]  # fmt: skip
+    # Suggested labels the repo lacks are still skipped, never created.
+    assert res["labels_skipped"] == ["missing", "agent-ok"]
+    assert res["labels"] == ["bug", "Docs", "spare-change"]
+    assert res["label_created"] == "spare-change"
+    assert gh.writes()[-1] == [
+        "issue", "edit", "2", "-R", "o/c", "--add-label", "bug,Docs,spare-change"
+    ]  # fmt: skip
+    rec = tasks.Store.load()[1]["issues"]["o/c#2"]
+    assert (rec["status"], rec["label_created"]) == ("done", "spare-change")
+    created = [e for e in events_lines() if e["type"] == "label.created"]
+    assert [(e["source"], e["data"]) for e in created] == [
+        ("owner", {"repo": "o/c", "label": "spare-change"})
+    ]
+
+
+def test_post_uses_existing_attribution_label(tmp_path):
+    held(tmp_path, suggested=())
+    gh = FakePostGh(labels=("bug", "Spare-Change"))
+    res = post.post(ATTR, "o/c", 2, runner=gh, env={})
+    assert not [c for c in gh.calls if c[:2] == ["label", "create"]]
+    assert res["labels"] == ["Spare-Change"] and res["label_created"] is None
+
+
+def test_post_attribution_label_already_on_issue(tmp_path):
+    held(tmp_path, suggested=())
+    gh = FakePostGh(labels=("spare-change",), on_issue=("spare-change",))
+    res = post.post(ATTR, "o/c", 2, runner=gh, env={})
+    assert res["labels"] == [] and res["labels_already_present"] == ["spare-change"]
+    assert not [c for c in gh.writes() if c[:2] in (["issue", "edit"], ["label", "create"])]
+
+
+def test_post_attribution_label_disabled(tmp_path):
+    held(tmp_path, suggested=())
+    gh = FakePostGh()
+    res = post.post(CFG, "o/c", 2, runner=gh, env={})
+    assert res["labels"] == [] and res["label_created"] is None
+    assert not [c for c in gh.calls if c[0] == "label" or c[:2] == ["issue", "edit"]]
+
+
+def test_post_attribution_label_create_failure_keeps_held(tmp_path, events_lines):
+    held(tmp_path)
+    gh = FakePostGh(create_fails=True)
+    res = post.post(ATTR, "o/c", 2, runner=gh, env={})
+    assert "gh label create spare-change failed: HTTP 403" in res["label_error"]
+    assert res["status"] == "held" and res["labels"] == []
+    assert not [c for c in gh.calls if c[:2] == ["issue", "edit"]]
+    assert not [e for e in events_lines() if e["type"] in ("label.created", "issue.labeled")]
+
+
+def test_post_never_creates_suggested_labels(tmp_path):
+    held(tmp_path, suggested=("brand-new", "other-new"))
+    gh = FakePostGh(labels=("spare-change",))
+    res = post.post(ATTR, "o/c", 2, runner=gh, env={})
+    assert not [c for c in gh.calls if c[:2] == ["label", "create"]]
+    assert res["labels_skipped"] == ["brand-new", "other-new"]
+    assert res["labels"] == ["spare-change"]
+
+
+def test_cli_post_prints_created_label_and_tag(tmp_path, monkeypatch, capsys):
+    from spare_change import cli
+
+    held(tmp_path, suggested=(), body=OLD)
+    monkeypatch.setenv("SPARE_CHANGE_ROLE", "broker")
+    monkeypatch.setattr(cli, "_load", lambda: ATTR)
+    real_post = post.post
+    monkeypatch.setattr(post, "post", lambda cfg, r, n: real_post(cfg, r, n, runner=FakePostGh()))
+    assert cli.main(["task", "post", "--repo", "o/c", "--issue", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "bot tag replaced at post time" in out
+    assert "label created: spare-change" in out
+    assert "labels added: spare-change" in out

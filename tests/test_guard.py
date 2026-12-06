@@ -33,6 +33,7 @@ class FakeRunner:
         comments=None,
         remotes=None,
         login="me",
+        labels=("bug", "docs", "question", "enhancement", "agent-ok"),
     ):
         self.remote = remote
         self.head = head
@@ -41,6 +42,7 @@ class FakeRunner:
         self.comments = comments or {}
         self.remotes = remotes
         self.login = login
+        self.labels = list(labels)
         self.calls: list[list[str]] = []
 
     def __call__(self, argv):
@@ -72,6 +74,8 @@ class FakeRunner:
             out = json.dumps(self.prs.get("view", {}))
         elif argv[0] == guard.REAL["gh"] and argv[1:3] == ["api", "user"]:
             out = f"{self.login}\n"
+        elif argv[0] == guard.REAL["gh"] and argv[1:3] == ["label", "list"]:
+            out = json.dumps([{"name": n} for n in self.labels])
         return subprocess.CompletedProcess(argv, rc, out, "")
 
 
@@ -110,7 +114,8 @@ TRIAGE_GH_DENIED = [
     ("issue comment 1 --body hi -R o/drafty", "needs mode comment"),
     ("issue edit 1 --add-label bug -R o/drafty", "needs mode comment"),
     ("issue close 1 -c x -R o/drafty", "needs mode comment"),
-    ("label create foo -R o/drafty", "needs mode comment"),
+    ("label create foo -R o/drafty", "creating labels is never allowed"),
+    ("label clone o/commenty -R o/drafty", "copying labels between repos is never allowed"),
     ("pr merge 1", "merging (including --auto) is never allowed"),
     ("pr merge 1 --auto --squash", "never allowed"),
     ("pr ready 1", "marking a PR ready"),

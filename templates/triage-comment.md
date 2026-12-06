@@ -1,6 +1,5 @@
 {marker}
-**Automated triage** by the repo owner's Spare Change agent. The owner reviews
-it; it may be wrong.
+🤖 **Automated triage** by the repo owner's Spare Change agent. The owner reviews it; it may be wrong.
 
 - **Type:** bug, feature, chore or question
 - **Area:** files or features involved
