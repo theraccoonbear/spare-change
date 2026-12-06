@@ -7,12 +7,13 @@
 # Tokens are podman secrets (`make secrets-import`, `make rotate-*-token`),
 # each mounted into only the service that needs it, at /run/secrets/NAME.
 # .env holds only non-secret settings such as DRY_RUN.
+#
+# `make build` builds the image once (Containerfile, with the cached Claude
+# Code binary as an extra build context). Compose neither builds nor pulls it.
 services:
   spare-change:
-    build:
-      context: .
-      dockerfile: Containerfile
     image: localhost/spare-change:latest
+    pull_policy: never
     env_file: .env
     environment:
       SPARE_CHANGE_CONFIG: /etc/spare-change/config.toml
@@ -29,10 +30,8 @@ services:
       - ${HOME}/.local/state/spare-change/host-usage:/var/lib/spare-change/host-usage:ro,z
 
   broker:
-    build:
-      context: .
-      dockerfile: Containerfile
     image: localhost/spare-change:latest
+    pull_policy: never
     entrypoint: ["tini", "--", "spare-change", "broker", "serve"]
     environment:
       SPARE_CHANGE_CONFIG: /etc/spare-change/config.toml

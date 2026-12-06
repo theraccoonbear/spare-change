@@ -5,3 +5,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 assets/*-raw.*
+# The Claude Code binary is cached outside the repo by scripts/fetch-claude.sh;
+# never commit a copy.
+/claude
+*.part
