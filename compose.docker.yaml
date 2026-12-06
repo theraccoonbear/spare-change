@@ -18,6 +18,12 @@
 #     secret files and write the dispatcher status dir without a chown.
 services:
   spare-change:
+    # Both services mount the agent-home volume. Created in parallel, Docker
+    # seeds the new volume from the image twice at once and fails ("mkdir
+    # .../_data/.claude: file exists", seen in CI). Creating the broker first
+    # serializes it; the dispatcher talks to the broker anyway.
+    depends_on:
+      - broker
     volumes:
       # Same target as in compose.yaml, which this entry replaces: no U.
       - ${HOME}/.local/state/spare-change/dispatcher:/var/lib/spare-change/dispatcher:rw,z

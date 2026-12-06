@@ -800,7 +800,7 @@ With docker, make (and `scripts/rotate-secret.sh`) set
 also reads the override file `compose.docker.yaml`. Podman never reads it,
 and nothing changes for podman. Running compose by hand takes the same
 files: `docker compose -f compose.yaml -f compose.docker.yaml ...`. The
-override changes three things.
+override changes four things.
 
 - **Secrets are files.** Plain `docker compose` has no `docker secret
   create` without Swarm. The two tokens live in
@@ -821,13 +821,18 @@ override changes three things.
   the secret files; `make logs` then shows the token as `unreadable(...)`.
 - **No `:U` on the dispatcher status mount.** Under podman, `:U` chowns
   `~/.local/state/spare-change/dispatcher` to the container user. Docker
-  has no such option (Docker Compose ignores it), so the override mounts
-  that directory `rw,z` without it. `make up` creates it mode 0755, owned by
+  has no such option (`docker run` rejects it with `invalid mode`, seen in
+  CI), so the override replaces that mount with one that is `rw,z` only. `make up` creates it mode 0755, owned by
   you and therefore by the container user, which writes
   `dispatcher-status.json` there for the host recorder. The host-usage
   directory stays read-only and needs no change: the recorder writes its
   files mode 0644. `:z` relabels for SELinux and is accepted on hosts
   without it.
+- **The broker starts first.** Both services mount the agent-home volume.
+  Docker seeds a new named volume from the image when a container first
+  mounts it, and two containers doing that at once fail with `mkdir
+  .../.claude: file exists` (seen in CI). The override adds `depends_on:
+  broker` to the dispatcher so they are created one after the other.
 
 The named volumes (agent home, broker state, broker socket) are created by
 Docker from the image, owned by the image's `agent` uid. After rebuilding
