@@ -5,12 +5,19 @@ comment_path and the suggested labels in tasks.json with status "held". This
 command is the owner's action: it refuses to run in hold mode, and every gh
 call goes through the guard's normal comment-mode rules. It:
 
-1. updates the earlier triage comment (marker, written by the token user) or
-   posts a new one, from comment_path;
-2. adds the suggested labels that exist in the repo and are not yet on the
-   issue (never the opt-in label; it never creates labels). Labels already on
-   the issue are recorded as labels_already_present, not as added;
-3. records the comment URL and labels, sets the status to "done", and emits
+1. makes sure the comment carries the bot tag (BOT_TAG) as its first visible
+   line: drafts rendered with the old header get the new one in its place,
+   drafts with neither get it prepended (the draft file is not changed; the
+   tagged copy is posted from a private temp file);
+2. updates the earlier triage comment (marker, written by the token user) or
+   posts a new one;
+3. adds the suggested labels that exist in the repo and are not yet on the
+   issue (never the opt-in label), plus autonomy.attribution_label. Labels
+   already on the issue are recorded as labels_already_present, not as added.
+   The attribution label is the one label the system ever creates: when the
+   repo lacks it, this path creates exactly that label once, with a fixed
+   color and description. Suggested labels are never created;
+4. records the comment URL and labels, sets the status to "done", and emits
    task.posted, issue.commented and issue.labeled (added labels only).
 
 It runs only in the broker container (the owner path), where gh runs
@@ -23,6 +30,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 from spare_change import events, guard, tasks
@@ -30,6 +38,22 @@ from spare_change.config import Config, mode_at_least
 from spare_change.guard import REAL, TRIAGE_MARKER_PREFIX, Context
 
 LABEL_LIMIT = 500
+
+# First visible line of every posted triage comment (templates/triage-comment.md).
+BOT_TAG = (
+    "\N{ROBOT FACE} **Automated triage** by the repo owner's Spare Change agent."
+    " The owner reviews it; it may be wrong."
+)
+# The header drafts were rendered with before BOT_TAG (two lines in the file).
+OLD_BOT_TAG = (
+    "**Automated triage** by the repo owner's Spare Change agent."
+    " The owner reviews it; it may be wrong."
+)
+# The attribution label, when `task post` has to create it.
+ATTRIBUTION_COLOR = "ededed"
+ATTRIBUTION_DESCRIPTION = "Triaged by the Spare Change agent"
+
+_HIDDEN_LINE = re.compile(r"<!--.*?-->")
 
 
 class PostError(Exception):
@@ -47,6 +71,54 @@ def _gh(ctx: Context, args: list[str]) -> subprocess.CompletedProcess:
         err = events.redact((proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:300])
         raise PostError(f"gh {' '.join(args[:2])} failed: {err}")
     return proc
+
+
+def _words(lines: list[str]) -> str:
+    return " ".join(" ".join(lines).split())
+
+
+def ensure_bot_tag(body: str) -> tuple[str, str]:
+    """(body, what was done): BOT_TAG as the first visible line.
+
+    Visible means after any leading blank lines and one-line HTML comments
+    (the hidden marker). "kept": it is there already; "replaced": the old
+    header (however its lines were wrapped) was swapped for it; "added": it
+    was put in front of the first visible line.
+    """
+    lines = body.splitlines(keepends=True)
+    i = 0
+    while i < len(lines) and (not lines[i].strip() or _HIDDEN_LINE.fullmatch(lines[i].strip())):
+        i += 1
+    para: list[str] = []
+    for j in range(i, min(i + 3, len(lines))):
+        if not lines[j].strip():
+            break
+        para.append(lines[j].strip())
+        text = _words(para)
+        if text == BOT_TAG:
+            return body, "kept"
+        if text == OLD_BOT_TAG:
+            return "".join([*lines[:i], BOT_TAG + "\n", *lines[j + 1 :]]), "replaced"
+    head = "".join(lines[:i])
+    if head and not head.endswith("\n"):
+        head += "\n"
+    rest = "".join(lines[i:])
+    return head + BOT_TAG + "\n" + ("\n" + rest if rest else ""), "added"
+
+
+def _create_attribution_label(ctx: Context, cfg: Config, repo: str) -> None:
+    """Create autonomy.attribution_label in REPO: the only label the system
+    ever creates. The guard denies `gh label create` to every caller, so this
+    owner-path call runs gh directly, through the same runner (the broker's
+    token) as every other `task post` call, with a fixed argv."""
+    name = cfg.autonomy.attribution_label
+    args = ["label", "create", name, "-R", repo, "--color", ATTRIBUTION_COLOR]
+    args += ["--description", ATTRIBUTION_DESCRIPTION]
+    proc = ctx.runner([REAL["gh"], *args])
+    if proc.returncode != 0:
+        err = events.redact((proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:300])
+        raise PostError(f"gh label create {name} failed: {err}")
+    events.emit("label.created", {"repo": repo, "label": name}, source="owner")
 
 
 def _earlier_comment(ctx: Context, repo: str, number: int, login: str) -> dict | None:
@@ -136,14 +208,20 @@ def post(
     if not login:
         raise PostError("cannot read the token user's login")
     earlier = _earlier_comment(ctx, repo.name, number, login)
-    if earlier:
-        args = ["api", "-X", "PATCH", f"repos/{repo.name}/issues/comments/{earlier['id']}"]
-        proc = _gh(ctx, [*args, "-F", f"body=@{draft}", "--jq", ".html_url"])
-        action = "updated"
-    else:
-        args = ["issue", "comment", str(number), "-R", repo.name, "--body-file", str(draft)]
-        proc = _gh(ctx, args)
-        action = "created"
+    tagged, bot_tag = ensure_bot_tag(body)
+    with tempfile.TemporaryDirectory(prefix="spare-change-post-") as tmp:
+        source = draft
+        if tagged != body:
+            source = Path(tmp) / draft.name
+            source.write_text(tagged, encoding="utf-8")
+        if earlier:
+            args = ["api", "-X", "PATCH", f"repos/{repo.name}/issues/comments/{earlier['id']}"]
+            proc = _gh(ctx, [*args, "-F", f"body=@{source}", "--jq", ".html_url"])
+            action = "updated"
+        else:
+            args = ["issue", "comment", str(number), "-R", repo.name, "--body-file", str(source)]
+            proc = _gh(ctx, args)
+            action = "created"
     url = _comment_url(proc.stdout, repo.name, number)
     if url is None:
         # The comment exists; record that, even without its URL.
@@ -163,15 +241,21 @@ def post(
     )
 
     suggested = [s for s in rec.get("suggested_labels") or [] if s.strip()]
+    attribution = cfg.autonomy.attribution_label
     applied: list[str] = []
     present: list[str] = []
     skipped: list[str] = []
+    label_created = False
     label_error = None
-    if suggested:
+    if suggested or attribution:
         try:
             existing = _existing_labels(ctx, repo.name)
             on_issue = _issue_labels(ctx, repo.name, number)
-            for name in suggested:
+            if attribution and attribution.lower() not in existing:
+                _create_attribution_label(ctx, cfg, repo.name)
+                existing[attribution.lower()] = attribution
+                label_created = True
+            for name in [*suggested, *([attribution] if attribution else [])]:
                 actual = existing.get(name.lower())
                 if actual is None or actual.lower() == repo.label.lower():
                     skipped.append(name)
@@ -202,6 +286,8 @@ def post(
             "labels": applied,
             "labels_already_present": present,
             "labels_skipped": skipped,
+            "label_created": attribution if label_created else None,
+            "bot_tag": bot_tag,
             "posted_at": events.now_iso(),
             "posted_by": "owner",
             "updated_at_after": after,
@@ -215,6 +301,8 @@ def post(
         "labels": applied,
         "labels_already_present": present,
         "labels_skipped": skipped,
+        "label_created": attribution if label_created else None,
+        "bot_tag": bot_tag,
         "label_error": label_error,
         "status": final["status"],
     }

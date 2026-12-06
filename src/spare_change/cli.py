@@ -138,6 +138,10 @@ def cmd_task(args) -> int:
             print(f"spare-change task post: {exc}", file=sys.stderr)
             return 2
         print(f"comment ({res['action']}): {res['url']}")
+        if res["bot_tag"] != "kept":
+            print(f"bot tag {res['bot_tag']} at post time (the draft file is unchanged)")
+        if res["label_created"]:
+            print(f"label created: {res['label_created']}")
         print(f"labels added: {', '.join(res['labels']) or 'none'}")
         if res["labels_already_present"]:
             print(f"labels already present: {', '.join(res['labels_already_present'])}")
