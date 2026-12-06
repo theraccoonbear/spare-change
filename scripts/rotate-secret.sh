@@ -10,10 +10,18 @@
 # otherwise from the first line of stdin. It is never printed. A plain
 # restart keeps the old secret mounted; the service is recreated so the new
 # one is mounted.
+#
+# The secret is a podman secret, or with CONTAINER=docker a secret file (see
+# scripts/secret-store.sh). With docker, COMPOSE_FILE defaults to
+# compose.yaml:compose.docker.yaml, as the Makefile sets it.
 set -euo pipefail
 
-podman=${CONTAINER:-podman}
-read -r -a compose <<<"${COMPOSE:-podman compose}"
+# shellcheck source=/dev/null
+. "$(dirname "${BASH_SOURCE[0]}")/secret-store.sh"
+read -r -a compose <<<"${COMPOSE:-${CONTAINER:-podman} compose}"
+if [ "$(secret_backend)" = file ]; then
+    export COMPOSE_FILE=${COMPOSE_FILE:-compose.yaml:compose.docker.yaml}
+fi
 
 case "${1:-}" in
     gh)
@@ -48,15 +56,14 @@ case "$1:$value" in
     *) echo "rotate: warning: the value does not look like a $label" >&2 ;;
 esac
 
-printf '%s' "$value" | timeout 30 "$podman" secret create --replace "$secret" - >/dev/null
-got=$(timeout 30 "$podman" secret inspect --showsecret --format '{{.SecretData}}' "$secret" \
-    </dev/null | tr -d '\n' | wc -c)
+printf '%s' "$value" | secret_put "$secret"
+got=$(secret_length "$secret")
 if [ "$got" -ne "${#value}" ]; then
-    echo "rotate: secret $secret has $got chars, expected ${#value}" >&2
+    echo "rotate: $(secret_where "$secret") has $got chars, expected ${#value}" >&2
     exit 1
 fi
 unset value
-echo "secret $secret replaced ($got chars); recreating service $service"
+echo "$(secret_where "$secret") replaced ($got chars); recreating service $service"
 timeout 300 "${compose[@]}" up -d --no-deps --force-recreate "$service" </dev/null
 if [ "$service" = spare-change ]; then
     echo "note: existing mngr agents keep the old Claude token in their env file;"

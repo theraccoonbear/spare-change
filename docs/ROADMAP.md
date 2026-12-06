@@ -109,11 +109,6 @@ read-only mounts or volume reads in one direction.
 - Non-draft PRs stay out of scope. If ever allowed, it is per repo and only
   where branch protection requires the owner's approval to merge.
 
-## Docker CI build
-
-- A CI job that builds the image with docker (not only podman) and runs
-  `make test` and `make lint`, to keep the Containerfile portable.
-
 ## Model passthrough
 
 - `spare-change agent create` passes `-- --model MODEL` to `mngr create`,

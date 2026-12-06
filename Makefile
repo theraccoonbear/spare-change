@@ -1,5 +1,18 @@
-CONTAINER ?= podman
+# podman or docker. Unset: podman if installed, else docker if installed.
+ifndef CONTAINER
+CONTAINER := $(shell if command -v podman >/dev/null 2>&1; then echo podman; \
+	elif command -v docker >/dev/null 2>&1; then echo docker; else echo podman; fi)
+endif
 COMPOSE ?= $(CONTAINER) compose
+# Docker (README, "Docker"): compose also reads compose.docker.yaml (secret
+# files, no :U), the secret files live in SPARE_CHANGE_SECRETS_DIR, and the
+# image's agent user gets your uid so it owns the files you own.
+ifeq ($(notdir $(CONTAINER)),docker)
+export COMPOSE_FILE ?= compose.yaml:compose.docker.yaml
+export SPARE_CHANGE_SECRETS_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/spare-change/secrets
+AGENT_UID ?= $(shell id -u)
+BUILD_ARGS := --build-arg AGENT_UID=$(AGENT_UID)
+endif
 SVC := spare-change
 # The image both compose services run. Override to build a test tag.
 IMAGE ?= localhost/spare-change:latest
@@ -14,7 +27,7 @@ BROKER_EXEC := $(COMPOSE) exec -T $(BROKER)
 SHELL_SCRIPTS := guard/gh guard/git guard/profile.sh host/statusline-recorder.sh \
 	scripts/agent-create.sh scripts/secrets-import.sh scripts/rotate-secret.sh \
 	scripts/gitleaks.sh scripts/pre-commit.sh scripts/fetch-claude.sh \
-	scripts/test-makefile-env.sh
+	scripts/test-makefile-env.sh scripts/secret-store.sh
 # Written by host/statusline-recorder.sh, mounted read-only into the container.
 HOST_USAGE_DIR ?= $(HOME)/.local/state/spare-change/host-usage
 # Written by the dispatcher (dispatcher-status.json), read by the recorder.
@@ -30,7 +43,7 @@ CONFIG ?= config.toml
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
 
-secrets-import: ## Move the tokens from .env into podman secrets (prints lengths only)
+secrets-import: ## Move the tokens from .env into podman secrets or, with docker, secret files (prints lengths only)
 	CONTAINER="$(CONTAINER)" scripts/secrets-import.sh .env
 
 rotate-gh-token: ## Replace the GitHub token secret (hidden prompt or stdin), recreate broker
@@ -61,7 +74,8 @@ fetch-claude: ## Download the pinned Claude Code binary to the host cache (once 
 	scripts/fetch-claude.sh
 
 build: fetch-claude ## Build the image from the cached Claude Code binary (no download in the build)
-	$(CONTAINER) build -f Containerfile -t $(IMAGE) \
+	@test "$(AGENT_UID)" != 0 || { echo "build: run as your own user, not root (AGENT_UID=0)"; exit 2; }
+	$(CONTAINER) build -f Containerfile -t $(IMAGE) $(BUILD_ARGS) \
 		--build-context claude="$$(scripts/fetch-claude.sh --print-dir)" \
 		--build-arg CLAUDE_CODE_VERSION=$(CLAUDE_CODE_VERSION) \
 		--build-arg CLAUDE_CODE_SHA256=$(CLAUDE_CODE_SHA256) .
