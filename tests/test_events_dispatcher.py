@@ -295,11 +295,11 @@ def test_claude_token_from_file(monkeypatch, tmp_path, capsys):
 # --- status and agent ----------------------------------------------------------------
 
 
-def test_status_render(fixed_clock):
+def test_status_render():
     cfg = parse_config({"repos": [{"name": "o/r"}]})
     out = io.StringIO()
     text = (FX / "real-snapshot.json").read_text()
-    assert status.render(cfg, out, usage_text=text, agent_state="MISSING") == 0
+    assert status.render(cfg, out, usage_text=text, agent_state="MISSING", now=NOW) == 0
     s = out.getvalue()
     for section in ("== config", "== usage", "== agent", "== decision", "== triage"):
         assert section in s

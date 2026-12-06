@@ -51,6 +51,11 @@ def test_comment_template_identical():
     assert tasks.render_comment_template() == want
 
 
+def test_templates_take_the_date():
+    assert "2027-01-02" in tasks.render_template(TASK, today="2027-01-02")
+    assert "2027-01-02" in tasks.render_comment_template(today="2027-01-02")
+
+
 def test_initial_message_identical():
     assert agent.initial_message(CFG) == old.initial_message(CFG)
 

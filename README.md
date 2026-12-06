@@ -771,6 +771,10 @@ For readers who know pip but not uv:
   there. To change dependencies, edit `pyproject.toml` and regenerate
   `uv.lock` with `uv lock` inside a container.
 - ruff is both the linter (`ruff check`) and the formatter (`ruff format`).
+- Code takes the time as a parameter (`now`, `clock`, `ts`); only entry
+  points read `spare_change.clock.now()`. In tests the real clock raises
+  (`tests/conftest.py`): pass the time in, or use the `fixed_clock` fixture
+  for an entry point. `@pytest.mark.real_clock` opts a test out.
 
 ## Layout
 

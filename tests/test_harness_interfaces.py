@@ -263,10 +263,9 @@ def test_tick_schedule_only_stops_a_running_agent_at_the_run_cap():
     assert dispatcher.RunState().data["cap_run_started_at"] == started
 
 
-def test_status_schedule_only(fixed_clock):
+def test_status_schedule_only():
     cfg = cfg_utc(active_hours=[hours()])
     out = io.StringIO()
-    fixed_clock.t = NOW
     status.render(
         cfg,
         out,
@@ -274,6 +273,7 @@ def test_status_schedule_only(fixed_clock):
         broker_info=lambda: {"name": "x", "role": "reader"},
         sources=[NullQuota()],
         runner=FakeRunner(),
+        now=NOW,
     )
     text = out.getvalue()
     assert "quota: none (schedule-only mode)" in text

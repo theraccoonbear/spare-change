@@ -81,7 +81,12 @@ def _usage_section(cfg: Config, w, mngr: Mngr, usage_text: str | None):
 def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str | None = None,
            agent_state: str | None = None, broker_info=None,
            sources: Sequence[QuotaSource] | None = None,
-           runner: AgentRunner | None = None) -> int:  # fmt: skip
+           runner: AgentRunner | None = None,
+           now: float | None = None) -> int:  # fmt: skip
+    """Write the status report. `now` (epoch seconds) is the decision time;
+    None reads the clock (the CLI)."""
+    if now is None:
+        now = clock.now()
     mngr = mngr or Mngr()
     runner = runner or build_runner(cfg, mngr)
     only_schedule = sources is not None and schedule_only(sources)
@@ -136,7 +141,6 @@ def render(cfg: Config, out: TextIO, mngr: Mngr | None = None, usage_text: str |
     w(f"  probe: {str(bool(run.data.get('probe'))).lower()}\n")
 
     w("\n== decision\n")
-    now = clock.now()
     if only_schedule:
         dec = decide_schedule_only(cfg, now, run.info(state))
     else:
