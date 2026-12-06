@@ -13,6 +13,26 @@ below and `skills/spare-change-triage/SKILL.md`). The issue lifecycle, from
 grooming to merge, and the branch naming rule, is in
 [docs/PROCESS.md](docs/PROCESS.md).
 
+## Quick start
+
+```sh
+git clone https://github.com/theraccoonbear/spare-change.git
+cd spare-change
+./setup.sh          # or: make setup
+```
+
+`./setup.sh` walks through the steps under "Setup": it checks the
+prerequisites (installing nothing), stores the Claude and GitHub tokens as
+secrets from hidden prompts, writes `config.toml` from
+`templates/config.toml.in` (backup and confirmation before replacing one),
+creates the host dirs, offers the status-line recorder, then builds and starts
+in dry run. It is safe to re-run and resumes where it stopped (`--from STEP`
+jumps to a step). `./setup.sh --yes` takes its answers from `SETUP_*`
+environment variables instead (listed at the top of `setup.sh`).
+
+Then `./setup.sh doctor` (or `make doctor`) checks the install; see "Health
+check". The sections below are the reference for each step.
+
 ## Prerequisites
 
 - podman with `podman compose` (podman-compose), and `make`. Nothing else is
@@ -24,8 +44,8 @@ grooming to merge, and the branch naming rule, is in
 
 ## Setup
 
-1. `make setup` copies `.env.example` to `.env` (if absent) and builds the
-   image (see "Building the image").
+1. Copy `.env.example` to `.env` (if absent) and run `make build` (see
+   "Building the image"). `./setup.sh` does this and the steps below.
 2. On any machine with a browser, run `claude setup-token`, then store the
    token with `make rotate-claude-token` (hidden prompt). It must be a
    subscription login token (Pro or Max), never an API key.
@@ -51,6 +71,20 @@ grooming to merge, and the branch naming rule, is in
 variables such as `AGENT_NAME` or `TARGET_REPOS` are no longer read; their
 settings are in `config.toml`. An older `.env` that still has the tokens is
 migrated with `make secrets-import` (see "Secrets").
+
+### Health check
+
+`./setup.sh doctor` (also `make doctor`, or `scripts/doctor.sh`) checks the
+install without changing anything and prints one line per check: ✓ fine,
+⚠ worth a look, ✗ broken, each ⚠ and ✗ with a one-line fix. It exits 1 if
+any check is ✗. It checks: the container runtime and compose; that both
+secrets exist (by name; values are never read); the GitHub token's days to
+expiry, from `spare-change broker info` when the containers run; that
+`config.toml` passes `make check-config`, and whether the dispatcher reports
+`config_invalid`; the image, and the cached Claude Code binary against its
+pinned sha256; the host dirs; the status-line recorder and the age of its
+data; the containers and the dispatcher's last decision; the effective
+`DRY_RUN`; and free disk space for the image store and the binary cache.
 
 ### Building the image
 
@@ -773,6 +807,7 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make hooks`, `make leaks` | install the gitleaks pre-commit hook; scan the full history (see "Leak hygiene") |
 | `make test`, `lint`, `fmt` | pytest, ruff check plus ruff format --check, ruff format plus autofix |
 | `make shellcheck` | shellcheck on the shell scripts, including the host recorder |
+| `make setup [SETUP_ARGS=--yes]`, `make doctor` | `./setup.sh`, the guided setup; `./setup.sh doctor`, the health check (see "Quick start", "Health check") |
 
 The container runs `tini -- spare-change dispatch`, which loops and exits
 promptly on SIGTERM.
@@ -1015,7 +1050,7 @@ container and is not reachable through the broker socket.
 ## CI
 
 `.github/workflows/ci.yml` runs on every pull request and every push to
-`main`, as four jobs. Each calls a script in `scripts/` so the same steps can
+`main`, as five jobs. Each calls a script in `scripts/` so the same steps can
 be read and run outside Actions:
 
 | Job | What it does |
@@ -1024,6 +1059,10 @@ be read and run outside Actions:
 | `test` | `scripts/ci-dev.sh test`: the same image, `pytest` with no network. The `dev` stage does not use the Claude Code binary, so CI never downloads it. |
 | `shellcheck` | `scripts/ci-shellcheck.sh`: shellcheck on the shell scripts. |
 | `gitleaks` | `scripts/ci-gitleaks.sh`: `scripts/gitleaks.sh history` with docker, using the image pinned by digest, over the full history. |
+| `macos` | `scripts/ci-macos.sh` on `macos-latest`: shellcheck on the setup scripts, then `scripts/test-setup.sh` with the code under test run by macOS's `/bin/bash` 3.2. |
+
+The `lint` job also runs `scripts/test-setup.sh`: the setup wizard and doctor
+against a scratch HOME with stub `podman`, `docker`, `curl` and `make`.
 
 The workflow needs no secrets and has read-only `contents` permission. Actions
 are pinned to commit SHAs; update the SHA and the version comment together.

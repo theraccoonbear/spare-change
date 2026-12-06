@@ -4,7 +4,7 @@
 set -euo pipefail
 
 scripts=(
-    guard/gh guard/git guard/profile.sh host/statusline-recorder.sh
+    guard/gh guard/git guard/profile.sh host/statusline-recorder.sh setup.sh
     scripts/*.sh
 )
 

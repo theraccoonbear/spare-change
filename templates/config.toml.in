@@ -1,0 +1,141 @@
+# Spare Change configuration, written by ./setup.sh from
+# templates/config.toml.in. Edit it freely; ./setup.sh keeps a backup before it
+# replaces this file and asks first. Secrets do not belong here: the Claude and
+# GitHub tokens are stored as secrets (README, "Secrets").
+#
+# This file is mounted read-only into the container at
+# /etc/spare-change/config.toml (override with env SPARE_CHANGE_CONFIG).
+# Check it with `make check-config`. The dispatcher re-reads it every tick; run
+# `make restart` after editing so the container sees the new file.
+#
+# Every setting says how it is enforced:
+#   dispatcher         the Python dispatcher acts on it (start/stop decisions)
+#   guard              the gh/git wrappers deny calls that break it
+#   agent instruction  the agent is told; nothing technical stops it
+
+[dispatcher]
+# Agent that mngr manages and the dispatcher starts and stops. [dispatcher]
+agent_name = "spare-change"
+# Seconds between dispatcher ticks; the tick before a 5-hour reset comes
+# sooner, see reset_margin_seconds. [dispatcher]
+interval_seconds = 300
+# true: log the decision and never start or stop the agent. Env DRY_RUN
+# (true/false) overrides this. [dispatcher]
+dry_run = true
+
+[schedule]
+# Time zone for active_hours, open_window_hours and pause_until. [dispatcher]
+timezone = "@TIMEZONE@"
+# Local times the agent may run, as "HH:MM-HH:MM" (24-hour). A range may wrap
+# midnight ("22:00-06:00"). Empty means any time. Outside these hours a running
+# agent is stopped. [dispatcher]
+active_hours = [@ACTIVE_HOURS@]
+# Local times in which the agent may open a new 5-hour window, as
+# "HH:MM-HH:MM" ranges like active_hours (empty: never). Inside them:
+#  - when the newest reading's 5-hour window has reset (no reading of the
+#    current window exists), the agent may start without knowing the window
+#    and runs until a reading of the new window arrives, within
+#    max_run_minutes, the weekly ceiling and pace, and overage;
+#  - a known window that resets by the end of the open period is used from
+#    its start: start_after_window_elapsed is waived, while 5-hour used stays
+#    below start_below_window_used (stop at stop_at_window_used);
+#  - a window that resets after the open period ends keeps the normal rules.
+# Outside them nothing changes. See "Open window hours" in README. [dispatcher]
+open_window_hours = [@OPEN_WINDOW_HOURS@]
+# Pause until this date ("2026-12-24", midnight at the start of that day) or
+# datetime ("2026-12-24T08:00"), in timezone. Empty means not paused. A running
+# agent is stopped while paused. [dispatcher]
+pause_until = ""
+
+[budget]
+# Start only after more than this percent of the 5-hour window has elapsed;
+# stop once a new window is not that far along. [dispatcher]
+start_after_window_elapsed = 90
+# Start only while 5-hour usage is below this percent. [dispatcher]
+start_below_window_used = 80
+# Stop when 5-hour usage reaches this percent, even mid-window. [dispatcher]
+stop_at_window_used = 95
+# Weekly headroom required to start: weekly used must be below
+# elapsed * (1 - margin * (100 - elapsed) / 100). Stop when weekly used is
+# above weekly elapsed. [dispatcher]
+weekly_pace_margin = 0.30
+# Never start at or above this weekly used percent; stop above it. [dispatcher]
+weekly_ceiling = 70
+# Stop a run that has lasted longer than this; no new start until that 5-hour
+# window resets. [dispatcher]
+max_run_minutes = 30
+# Usage data older than this (or flagged stale by mngr) is stale; see the
+# stale-data rule in README. Applies to both usage sources. [dispatcher]
+max_data_age_minutes = 30
+# A run started on stale data whose 5-hour window is still open (a probe) is
+# stopped if it has produced no fresh usage data after this many minutes.
+# A stale reading whose 5-hour window has already reset never starts the agent.
+# [dispatcher]
+probe_minutes = 10
+# A running agent is stopped once the 5-hour window resets within
+# interval_seconds plus this many seconds, and the dispatcher's next tick is
+# pulled in to land this many seconds before each reset, so no run continues
+# into (and opens) the next window. [dispatcher]
+reset_margin_seconds = 60
+# Never start when the 5-hour window resets in less than this many seconds.
+# [dispatcher]
+min_run_seconds = 300
+
+[usage]
+# Quota recorded by the host Claude Code status line
+# (host/statusline-recorder.sh). The dispatcher uses whichever reading is newer,
+# this file or `mngr usage`. compose.yaml mounts the host dir
+# ~/.local/state/spare-change/host-usage here read-only. "" disables it.
+# [dispatcher]
+host_usage_file = "/var/lib/spare-change/host-usage/latest.json"
+
+[autonomy]
+# Global ceiling for what the agent may do on GitHub. Each repo gets
+# min(autonomy.mode, repo mode); repos not listed below are read-only.
+#   "triage"    read only; triage reports stay local
+#   "comment"   also, on that repo's issues only: one triage comment per issue,
+#               adding existing labels, title and body edits, closing as not
+#               planned or duplicate with a comment. Agents never create labels.
+#   "draft-pr"  also push agent branches and open draft PRs (never ready,
+#               merged or auto-merged)
+# See the mode table in README. [guard]
+mode = "@MODE@"
+# draft-pr mode: no new PR while this many own draft PRs are open (across all
+# listed repos). [guard]
+max_open_draft_prs = 3
+# draft-pr mode: at most this many new PRs per UTC day. [guard]
+max_new_prs_per_day = 2
+# Label the owner path (`make post`) adds to every issue it posts on. It is the
+# only label the system ever creates: once per repo, when missing. "" turns it
+# off; it must not be a repo's opt-in label. Default "spare-change". [owner path]
+# attribution_label = "spare-change"
+
+[method]
+# Claude Code model, passed as `-- --model MODEL` on `spare-change agent create`.
+# Applies to newly created agents only. [dispatcher]
+model = "sonnet"
+# Bugs need a reproduction (failing test or exact steps) before a fix.
+# [agent instruction]
+require_repro = true
+# Work on one issue at a time: `spare-change task next` keeps returning the
+# current issue until `task done`. Only true is implemented; false is reserved.
+# [dispatcher]
+one_issue_at_a_time = true
+
+# Repos the agent works on. All open issues are triaged; the label marks issues
+# the owner has approved for draft-PR work later.
+#   name          owner/repo
+#   label         opt-in label the owner adds to approve draft-PR work; the
+#                 agent may not add or remove it [guard]
+#   mode          this repo's mode; effective mode = min(autonomy.mode, mode) [guard]
+#   max_mode      highest mode this repo may ever use; config fails to load if
+#                 mode exceeds it. autonomy.mode may exceed it, because the
+#                 effective mode is capped by mode anyway. [guard]
+#   priority      lower numbers are triaged first [dispatcher]
+#   test_command  how to run the repo's tests, if known [agent instruction]
+#   notes         context for the agent [agent instruction]
+#
+# ./setup.sh sets max_mode to the mode chosen for the repo. To allow a higher
+# mode later, raise both.
+
+@REPOS@
