@@ -32,6 +32,7 @@ check "DEV_IMAGE default" "localhost/spare-change-dev:latest" "$out"
 out=$(timeout 60 make -n review REPO=o/c ALL=1 </dev/null)
 check "review passes the width" "-e COLUMNS=\$(tput cols" "$out"
 check "review passes the colour choice" "-e SPARE_CHANGE_COLOR=\$color" "$out"
+# shellcheck disable=SC2016 # the literal recipe text, not an expansion
 check "review honours NO_COLOR" '[ -z "${NO_COLOR-}" ]' "$out"
 check "review passes ALL and REPO" '--repo "o/c" --all' "$out"
 
@@ -46,6 +47,7 @@ out=$(timeout 60 make COMPOSE='printenv PODMAN_COMPOSE_WARNING_LOGS' status </de
 check "compose banner off" "false" "$out"
 
 # REASON reaches review reject as one argument, quotes and all.
+# shellcheck disable=SC2016 # a literal backquote, to show it is not run
 reason='dup of "#2"; it'"'"'s `x`'
 out=$(timeout 60 make COMPOSE="printf '[%s]\\n'" review-reject REPO=o/c ISSUE=3 REASON="$reason" </dev/null)
 check "review-reject keeps quotes in REASON" "[$reason]" "$out"
