@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Check that user-overridable Makefile variables honour the environment, not only
-# the `make VAR=x` argument form. Uses `make -n`, so nothing is built or run.
+# the `make VAR=x` argument form, and what the review targets pass to compose.
+# Uses `make -n`, or COMPOSE set to printf/printenv, so nothing is built or run.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -26,5 +27,27 @@ check "CONFIG from the environment" "env-override.toml" "$out"
 
 out=$(timeout 60 make -n test </dev/null)
 check "DEV_IMAGE default" "localhost/spare-change-dev:latest" "$out"
+
+# make review passes the host terminal's width and colour choice into exec -T.
+out=$(timeout 60 make -n review REPO=o/c ALL=1 </dev/null)
+check "review passes the width" "-e COLUMNS=\$(tput cols" "$out"
+check "review passes the colour choice" "-e SPARE_CHANGE_COLOR=\$color" "$out"
+check "review honours NO_COLOR" '[ -z "${NO_COLOR-}" ]' "$out"
+check "review passes ALL and REPO" '--repo "o/c" --all' "$out"
+
+out=$(timeout 60 make COMPOSE="printf '[%s]\\n'" review </dev/null)
+check "review without a TTY: no colour" "[SPARE_CHANGE_COLOR=never]" "$out"
+check "review without a TTY: a width" "[COLUMNS=" "$out"
+out=$(timeout 60 make COMPOSE="printf '[%s]\\n'" review COLOR=always </dev/null)
+check "review COLOR=always" "[--color=always]" "$out"
+
+# The compose provider banner is switched off for every target.
+out=$(timeout 60 make COMPOSE='printenv PODMAN_COMPOSE_WARNING_LOGS' status </dev/null 2>/dev/null || true)
+check "compose banner off" "false" "$out"
+
+# REASON reaches review reject as one argument, quotes and all.
+reason='dup of "#2"; it'"'"'s `x`'
+out=$(timeout 60 make COMPOSE="printf '[%s]\\n'" review-reject REPO=o/c ISSUE=3 REASON="$reason" </dev/null)
+check "review-reject keeps quotes in REASON" "[$reason]" "$out"
 
 exit "$fail"
