@@ -667,7 +667,7 @@ a repo, call it once per held issue, or use the review inbox below.
 runs it in the broker container, like `make post`:
 
 ```
-make review [REPO=R]                         # held drafts: age, words, check, ready, title
+make review [REPO=R] [ALL=1] [COLOR=always|never]   # held drafts, grouped by repo
 make review-show REPO=R ISSUE=N [REPORT=1]   # the draft (and the report)
 make review-approve REPO=R ISSUES="N M" [FORCE=1]
 make review-reject REPO=R ISSUE=N REASON="..."
@@ -675,18 +675,50 @@ make review-export DIR=drafts [REPO=R]       # edit drafts/<owner>__<repo>/N.com
 make review-import DIR=drafts
 ```
 
-Sample `make review` output:
+Sample `make review` output (80 columns, no colour):
 
 ```
-ISSUE                        AGE  WORDS  CHECK    READY  TITLE
-theraccoonbear/exprforge#6    2d     58  ok       yes    Parser drops whitespace
-theraccoonbear/exprforge#9    3h     58  1 prob   no     Flaky timeout
-                            - missing sections: Plan
+  #     AGE  WORDS  CHECK  READY  TITLE
+theraccoonbear/exprforge  4 ready, 1 not ready, 0 need work
+  #6    17h    230  ok     yes    REPL: interactive CLI for expr/fn, built on...
+  #8    17h    232  ok     yes    Equivalence-checking harness (evaluate-base...
+  #9    17h    228  ok     yes    Constant folding pass over the AST
+  #11   17h    227  ok     yes    Pretty-printer round-trips every node kind
+  #12   17h    228  ok     no     Units of measure in numeric literals
+theraccoonbear/FunBunRun  0 ready, 20 need work
+  20 drafts use the old format -> make retriage REPO=theraccoonbear/FunBunRun
+theraccoonbear/Simcockify  0 ready, 13 need work
+  13 drafts use the old format -> make retriage REPO=theraccoonbear/Simcockify
+theraccoonbear/spare-change  1 ready, 1 not ready, 1 need work
+  #12   12h    231  ok     yes    Status shows the next window reset in local...
+  #6    12h    228  ok     no     Review inbox for held triage reports
+  1 draft fails check-comment -> make review ALL=1 REPO=theraccoonbear/spare-...
+theraccoonbear/Super-Spaceguy-Shooter  52 reports (triage mode, nothing to po...
+
+7 drafts pass the check (5 ready), 34 need work, 52 report-only
+next: make review-show REPO=theraccoonbear/exprforge ISSUE=6
+      make review-approve REPO=theraccoonbear/exprforge ISSUES="6 ..."
+      make review ALL=1 lists the 34 collapsed drafts
 ```
 
-`WORDS` ends in `!` above the comment word limit; `CHECK` is the
-`task check-comment` result, with each problem listed below the row; `READY`
-is the value in the draft's `Size / risk / deps / ready` line.
+- Rows are grouped by repo under a header with its counts. The default view
+  lists the drafts that pass `task check-comment`, ready ones first.
+  Failing drafts are collapsed into one line per repo: drafts in the old
+  format (none of the grooming sections) point at `make retriage`, other
+  failures at `make review ALL=1`. `ALL=1` (`--all`) lists every row, each
+  problem on one line below it.
+- Held issues of a repo whose mode cannot comment (triage) have a report and
+  no draft. They are not inbox rows; each such repo gets one dim line.
+- `WORDS` ends in `!` above the comment word limit; `CHECK` is the
+  `task check-comment` result with a short reason; `READY` is the value in
+  the draft's `Size / risk / deps / ready` line.
+- Width and colour: `exec -T` gives the container no terminal, so
+  `make review` passes the host's width (`COLUMNS`, from `tput cols`) and
+  colour choice (`SPARE_CHANGE_COLOR`: on when stdout is a terminal and
+  `NO_COLOR` is unset or empty). No line is wider than the terminal: the
+  title is cut with an ellipsis, and below 70 columns `WORDS` is dropped,
+  below 56 `AGE` as well. `COLOR=always|never` (`--color`) overrides the
+  choice. Without colour the output is plain ASCII.
 
 - **approve** posts each draft through `task post` (the same code), so
   only approve writes to GitHub. A draft that fails `check-comment` is

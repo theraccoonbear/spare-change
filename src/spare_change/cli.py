@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from spare_change import (
     guard,
     post,
     review,
+    review_view,
     status,
     tasks,
 )
@@ -266,7 +269,14 @@ def cmd_review(args) -> int:
         return 2
     try:
         if args.review_cmd == "list":
-            for line in review.format_list(review.held_items(cfg, args.repo), clock.now()):
+            items, reports = review.inbox(cfg, args.repo)
+            # COLUMNS (passed in by make review) wins; else the TTY; else 100.
+            width = shutil.get_terminal_size((100, 24)).columns
+            color = review_view.use_color(args.color, dict(os.environ), sys.stdout.isatty())
+            lines = review_view.format_list(
+                items, clock.now(), reports, width=width, color=color, show_all=args.all
+            )
+            for line in lines:
                 print(line)
             return 0
         if args.review_cmd == "show":
@@ -488,6 +498,13 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = rv.add_subparsers(dest="review_cmd", required=True)
     rl = rsub.add_parser("list", help="held drafts: age, words, check-comment, ready, title")
     rl.add_argument("--repo", help="only this repo")
+    rl.add_argument("--all", action="store_true", help="every draft, also those failing the check")
+    rl.add_argument(
+        "--color",
+        choices=review_view.COLOR_MODES,
+        default="auto",
+        help="auto: on for a TTY (or SPARE_CHANGE_COLOR=always), off with NO_COLOR",
+    )
     rs = rsub.add_parser("show", help="print a draft (and the report with --report)")
     rs.add_argument("repo")
     rs.add_argument("issue", type=int)

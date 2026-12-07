@@ -6,7 +6,9 @@ review of that queue. Only `approve` writes to GitHub, and it does so through
 post.post, the code behind `task post`.
 
 - list: held issues with title, the draft's word count, the check-comment
-  result, the "ready" value from the draft, and the age of the hold.
+  result, the "ready" value from the draft, and the age of the hold; the
+  view is review_view. Held issues of a repo whose mode cannot comment have
+  only a report and are counted, not listed.
 - show: one draft (and the report with --report).
 - approve: check-comment, then post.post once per issue; a draft with
   problems is refused unless forced. Emits review.approved.
@@ -41,6 +43,8 @@ HELD = "held"
 # The largest draft import accepts, in bytes.
 MAX_DRAFT_BYTES = 256 * 1024
 _EXPORT_NAME = re.compile(r"^([A-Za-z0-9_.-]+)/(\d+)\.comment\.md$")
+# The check-comment problem of a draft that has none of the grooming sections.
+OLD_FORMAT = f"missing sections: {', '.join(tasks.COMMENT_SECTIONS)}"
 _READY = re.compile(r"\bready(?:\s+for\s+agent)?\s*:\s*\**\s*(yes|no)\b", re.I)
 
 
@@ -61,10 +65,16 @@ class Item:
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     ready: str = "?"
+    report_only: bool = False
 
     @property
     def ref(self) -> str:
         return tasks.key(self.repo, self.number)
+
+    @property
+    def old_format(self) -> bool:
+        """A draft from before the grooming format: none of its sections."""
+        return OLD_FORMAT in self.problems
 
 
 def ready_value(text: str) -> str:
@@ -114,6 +124,10 @@ def _item(cfg: Config, k: str, rec: dict) -> Item:
         draft=draft,
         report=report,
     )
+    if not draft.is_file() and not (repo and tasks.draft_comment(cfg, repo)):
+        # A repo whose mode cannot comment keeps only the report: nothing to post.
+        item.report_only = True
+        return item
     item.problems, item.warnings = tasks.check_comment(draft)
     try:
         text = draft.read_text(encoding="utf-8", errors="replace")
@@ -125,7 +139,25 @@ def _item(cfg: Config, k: str, rec: dict) -> Item:
 
 
 def held_items(cfg: Config, repo_name: str | None = None) -> list[Item]:
-    """Held issues (of REPO only, when given), by repo and number."""
+    """Held issues with a comment draft to review (of REPO only, when given),
+    by repo and number. Report-only issues (see inbox) are left out."""
+    return [i for i in _held(cfg, repo_name) if not i.report_only]
+
+
+def inbox(cfg: Config, repo_name: str | None = None) -> tuple[list[Item], dict[str, int]]:
+    """(held_items, {repo: held issues without a draft in a mode that cannot
+    comment}). Those issues have a triage report only and nothing to post."""
+    items, reports = [], {}
+    for i in _held(cfg, repo_name):
+        if i.report_only:
+            reports[i.repo] = reports.get(i.repo, 0) + 1
+        else:
+            items.append(i)
+    return items, reports
+
+
+def _held(cfg: Config, repo_name: str | None = None) -> list[Item]:
+    """Every held issue (of REPO only, when given), by repo and number."""
     _, data = tasks.Store.load()
     want = _repo(cfg, repo_name).name.lower() if repo_name else None
     out = []
@@ -416,20 +448,3 @@ def import_drafts(cfg: Config, files: dict[str, str]) -> ImportResult:
         )
         res.imported.append(name)
     return res
-
-
-def format_list(items: list[Item], now: float) -> list[str]:
-    """The `review list` table: one line per issue, then its problems."""
-    if not items:
-        return ["no held drafts"]
-    width = max(len(i.ref) for i in items)
-    lines = [f"{'ISSUE':<{width}}  {'AGE':>4}  {'WORDS':>5}  {'CHECK':<7}  READY  TITLE"]
-    for i in items:
-        check = "ok" if not i.problems else f"{len(i.problems)} prob"
-        words = f"{i.words}{'!' if i.words > tasks.MAX_COMMENT_WORDS else ''}"
-        lines.append(
-            f"{i.ref:<{width}}  {age(i.held_at, now):>4}  {words:>5}  {check:<7}  "
-            f"{i.ready:<5}  {i.title}"
-        )
-        lines += [f"{'':<{width}}  - {p}" for p in i.problems]
-    return lines

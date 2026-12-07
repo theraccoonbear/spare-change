@@ -8,7 +8,7 @@ import tarfile
 
 import pytest
 
-from spare_change import post, review, tasks
+from spare_change import post, review, review_view, tasks
 from spare_change.guard import TRIAGE_MARKER
 from test_hold import CFG, HOLD, TAGGED, FakePostGh, write_draft
 from test_tasks import FakeGh, issue, write_report
@@ -18,16 +18,6 @@ pytestmark = pytest.mark.usefixtures("fixed_clock")
 # A draft that keeps the marker but fails check-comment (no Plan section).
 NO_PLAN = TAGGED.replace("**Plan:**\n1. `src/parse.py`", "Steps:\n- `src/parse.py`")
 DAY = 86400
-
-
-class MultiGh(FakePostGh):
-    """FakePostGh for any issue number of o/c, not only #2."""
-
-    def __call__(self, argv):
-        proc = super().__call__(argv)
-        if argv[1:3] == ["issue", "comment"]:
-            proc.stdout = proc.stdout.replace("/issues/2#", f"/issues/{argv[3]}#")
-        return proc
 
 
 def hold(tmp_path, *numbers, suggested=("bug",)):
@@ -58,11 +48,12 @@ def broker(monkeypatch):
 def post_spy(monkeypatch):
     """Wraps post.post (the `task post` path) with a fake gh; records each call."""
     real = post.post
-    gh = MultiGh()
+    gh = FakePostGh()
     calls: list[tuple[str, int]] = []
 
     def spy(cfg, repo, number, runner=None, env=None):
         calls.append((repo, number))
+        gh.number = number  # the fake answers the calls for this issue
         return real(cfg, repo, number, runner=gh, env={})
 
     monkeypatch.setattr(post, "post", spy)
@@ -83,14 +74,16 @@ def test_list_shows_held_drafts_with_checks(tmp_path, fixed_clock):
         ("o/c#3", "yes", ["missing sections: Plan"]),
     ]
     assert items[0].words == tasks.comment_words(TAGGED)
-    lines = review.format_list(items, fixed_clock.t + 2 * DAY)
-    assert lines[0].split() == ["ISSUE", "AGE", "WORDS", "CHECK", "READY", "TITLE"]
-    assert lines[1].split() == ["o/c#2", "2d", str(items[0].words), "ok", "yes", "Issue", "2"]
-    assert lines[2].split()[:6] == ["o/c#3", "2d", str(items[1].words), "1", "prob", "yes"]
-    assert lines[3].strip() == "- missing sections: Plan"
+    lines = review_view.format_list(items, fixed_clock.t + 2 * DAY, show_all=True)
+    assert lines[0].split() == ["#", "AGE", "WORDS", "CHECK", "READY", "TITLE"]
+    assert lines[1].split() == ["o/c", "1", "ready,", "1", "need", "work"]
+    assert lines[2].split() == ["#2", "2d", str(items[0].words), "ok", "yes", "Issue", "2"]
+    assert lines[3].split()[:6] == ["#3", "2d", str(items[1].words), "x", "sections", "yes"]
+    assert lines[4].strip() == "- missing sections: Plan"
 
 
-def test_list_filters_and_skips_non_held(tmp_path, run_cli, broker):
+def test_list_filters_and_skips_non_held(tmp_path, run_cli, broker, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "100")
     hold(tmp_path, 2, 3)
     review.reject(CFG, "o/c", 3, "duplicate of #2")
     assert [i.number for i in review.held_items(CFG, "o/c")] == [2]
@@ -99,10 +92,33 @@ def test_list_filters_and_skips_non_held(tmp_path, run_cli, broker):
         review.held_items(CFG, "o/nope")
     rc, out, _ = run_cli("review", "list")
     assert rc == 0
-    assert "o/c#2" in out and "o/c#3" not in out
+    assert "#2 " in out and "#3" not in out
     assert " 0m " in out
     rc, out, _ = run_cli("review", "list", "--repo", "o/t")
     assert (rc, out) == (0, "no held drafts\n")
+
+
+def test_report_only_issues_are_not_inbox_rows(tmp_path, run_cli, broker, monkeypatch):
+    """A held issue of a triage-mode repo has a report and no draft: it is
+    counted on one dim line, not listed as a broken draft."""
+    monkeypatch.setenv("COLUMNS", "100")
+    hold(tmp_path, 2)
+    gh = FakeGh({"o/t": [issue(5), issue(6)]})
+    for n in (5, 6):
+        tasks.next_task(CFG, gh, env={**HOLD, "SPARE_CHANGE_ONE_ISSUE": f"o/t#{n}"})
+        tasks.mark_done(CFG, "o/t", n, str(write_report(tmp_path, name=f"t{n}.md")), env=HOLD)
+    assert tasks.Store.load()[1]["issues"]["o/t#5"]["status"] == "held"
+    assert [i.ref for i in review.held_items(CFG)] == ["o/c#2"]
+    items, reports = review.inbox(CFG)
+    assert ([i.ref for i in items], reports) == (["o/c#2"], {"o/t": 2})
+    rc, out, _ = run_cli("review", "list", "--all")
+    assert rc == 0
+    assert "cannot be read" not in out and "#5" not in out
+    assert "o/t  2 reports (triage mode, nothing to post) -> make triage-report" in out
+    assert "1 report-only" not in out and "2 report-only" in out
+    rc, out, _ = run_cli("review", "list", "--repo", "o/t")
+    assert out.splitlines()[0].startswith("o/t  2 reports")
+    assert review.export_tar(CFG, io.BytesIO(), 0) == ["o__c/2.comment.md", "o__c/2.report.md"]
 
 
 @pytest.mark.parametrize(
