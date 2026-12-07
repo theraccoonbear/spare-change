@@ -20,12 +20,20 @@ HOST_USAGE_DIR ?= $(HOME)/.local/state/spare-change/host-usage
 # Written by the dispatcher (dispatcher-status.json), read by the recorder.
 DISPATCHER_DIR ?= $(HOME)/.local/state/spare-change/dispatcher
 CONFIG ?= config.toml
+# podman compose prints a banner naming the external compose provider on every
+# call; podman-compose(1) documents this variable to turn it off.
+export PODMAN_COMPOSE_WARNING_LOGS ?= false
+# The host terminal for `make review`: exec -T gives the container no TTY, so
+# its width and colour choice are passed in. The recipe sets `color` first,
+# because a test inside $$(...) would see a pipe, not the terminal.
+HOST_TERM_ENV = -e COLUMNS=$$(tput cols 2>/dev/null || echo 100) -e SPARE_CHANGE_COLOR=$$color
+HOST_COLOR = color=never; [ -t 1 ] && [ -z "$${NO_COLOR-}" ] && color=always;
 
 .DEFAULT_GOAL := help
 .PHONY: help setup host-dir fetch-claude build up down restart logs status tick config check-config shell \
 	dev-image test lint fmt shellcheck agent agent-held agent-revoke broker-list post retriage \
 	broker-logs seed attach triage-report secrets-import rotate-gh-token rotate-claude-token \
-	hooks leaks
+	hooks leaks review review-show review-approve review-reject review-export review-import
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -136,6 +144,36 @@ post: ## Owner: post a held draft: make post REPO=owner/repo ISSUE=N (runs in th
 retriage: ## Owner: queue triaged issues again: make retriage REPO=owner/repo [ISSUES="8 9"] (broker)
 	@test -n "$(REPO)" || { echo "usage: make retriage REPO=owner/repo [ISSUES=\"N M\"]"; exit 2; }
 	$(BROKER_EXEC) spare-change task retriage --repo "$(REPO)" $(foreach n,$(ISSUES),--issue $(n))
+
+# Review inbox (owner path, broker container). Export and import move the drafts
+# as a tar stream through `exec -T` (stdin and stdout), so no host directory is
+# mounted. Export refuses to overwrite files already in DIR (tar -k).
+review: ## Owner: list held drafts: make review [REPO=owner/repo] [ALL=1] [COLOR=always|never]
+	@$(HOST_COLOR) $(COMPOSE) exec -T $(HOST_TERM_ENV) $(BROKER) spare-change review list \
+		$(if $(REPO),--repo "$(REPO)") $(if $(ALL),--all) $(if $(COLOR),--color=$(COLOR))
+
+review-show: ## Owner: print a held draft: make review-show REPO=owner/repo ISSUE=N [REPORT=1]
+	@test -n "$(REPO)" && test -n "$(ISSUE)" || { echo "usage: make review-show REPO=owner/repo ISSUE=N [REPORT=1]"; exit 2; }
+	$(BROKER_EXEC) spare-change review show "$(REPO)" "$(ISSUE)" $(if $(REPORT),--report)
+
+review-approve: ## Owner: post held drafts: make review-approve REPO=owner/repo ISSUES="N M" [FORCE=1]
+	@test -n "$(REPO)" && test -n "$(ISSUES)$(ISSUE)" || { echo "usage: make review-approve REPO=owner/repo ISSUES=\"N M\" [FORCE=1]"; exit 2; }
+	$(BROKER_EXEC) spare-change review approve "$(REPO)" $(ISSUES) $(ISSUE) $(if $(FORCE),--force)
+
+# REASON reaches the shell as an environment variable, so quotes in it are safe.
+review-reject: export REASON := $(value REASON)
+review-reject: ## Owner: reject a held draft: make review-reject REPO=owner/repo ISSUE=N REASON="..."
+	@test -n "$(REPO)" && test -n "$(ISSUE)" && test -n "$$REASON" || { echo "usage: make review-reject REPO=owner/repo ISSUE=N REASON=\"...\""; exit 2; }
+	$(BROKER_EXEC) spare-change review reject "$(REPO)" "$(ISSUE)" --reason "$$REASON"
+
+review-export: ## Owner: copy held drafts to a host dir: make review-export DIR=path [REPO=owner/repo]
+	@test -n "$(DIR)" || { echo "usage: make review-export DIR=path [REPO=owner/repo]"; exit 2; }
+	mkdir -p "$(DIR)"
+	$(BROKER_EXEC) spare-change review export $(if $(REPO),--repo "$(REPO)") - | tar -x -k -C "$(DIR)"
+
+review-import: ## Owner: replace held drafts with the edited *.comment.md in DIR: make review-import DIR=path
+	@test -n "$(DIR)" || { echo "usage: make review-import DIR=path"; exit 2; }
+	tar -c -C "$(DIR)" --exclude='*/history' . | $(BROKER_EXEC) spare-change review import -
 
 seed: ## Send one short prompt so mngr usage has data
 	$(EXEC) spare-change agent seed

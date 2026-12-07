@@ -10,6 +10,8 @@ Grooming comments link here instead of explaining it each time.
    criteria, a plan naming the files, and numbered decisions it made from the
    evidence. Open questions appear only when the evidence cannot settle them
    (at most two, each with a recommended answer).
+   In a held run the comment waits in the owner's review inbox
+   (`make review`), where it is approved (posted), edited or rejected.
 2. **Owner replies.** "yes" accepts every decision. To override one, reply
    by number with the new choice, for example "2: use random sampling".
 3. **Owner adds `agent-ok`.** This is the go-ahead for agent work. Only the

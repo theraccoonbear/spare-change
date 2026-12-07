@@ -659,7 +659,86 @@ Suggested labels already on the issue are skipped and recorded as
 `make post` posts one issue per call: it needs both `REPO` and `ISSUE`, and
 `task post` acts only on that issue's record, which must have status
 `held`. There is no per-repo or post-all mode; to post every held draft of
-a repo, call it once per held issue.
+a repo, call it once per held issue, or use the review inbox below.
+
+### Review inbox
+
+`spare-change review` is the owner's queue of held drafts. Each make target
+runs it in the broker container, like `make post`:
+
+```
+make review [REPO=R] [ALL=1] [COLOR=always|never]   # held drafts, grouped by repo
+make review-show REPO=R ISSUE=N [REPORT=1]   # the draft (and the report)
+make review-approve REPO=R ISSUES="N M" [FORCE=1]
+make review-reject REPO=R ISSUE=N REASON="..."
+make review-export DIR=drafts [REPO=R]       # edit drafts/<owner>__<repo>/N.comment.md
+make review-import DIR=drafts
+```
+
+Sample `make review` output (80 columns, no colour):
+
+```
+  #     AGE  WORDS  CHECK  READY  TITLE
+theraccoonbear/exprforge  4 ready, 1 not ready, 0 need work
+  #6    17h    230  ok     yes    REPL: interactive CLI for expr/fn, built on...
+  #8    17h    232  ok     yes    Equivalence-checking harness (evaluate-base...
+  #9    17h    228  ok     yes    Constant folding pass over the AST
+  #11   17h    227  ok     yes    Pretty-printer round-trips every node kind
+  #12   17h    228  ok     no     Units of measure in numeric literals
+theraccoonbear/FunBunRun  0 ready, 20 need work
+  20 drafts use the old format -> make retriage REPO=theraccoonbear/FunBunRun
+theraccoonbear/Simcockify  0 ready, 13 need work
+  13 drafts use the old format -> make retriage REPO=theraccoonbear/Simcockify
+theraccoonbear/spare-change  1 ready, 1 not ready, 1 need work
+  #12   12h    231  ok     yes    Status shows the next window reset in local...
+  #6    12h    228  ok     no     Review inbox for held triage reports
+  1 draft fails check-comment -> make review ALL=1 REPO=theraccoonbear/spare-...
+theraccoonbear/Super-Spaceguy-Shooter  52 reports (triage mode, nothing to po...
+
+7 drafts pass the check (5 ready), 34 need work, 52 report-only
+next: make review-show REPO=theraccoonbear/exprforge ISSUE=6
+      make review-approve REPO=theraccoonbear/exprforge ISSUES="6 ..."
+      make review ALL=1 lists the 34 collapsed drafts
+```
+
+- Rows are grouped by repo under a header with its counts. The default view
+  lists the drafts that pass `task check-comment`, ready ones first.
+  Failing drafts are collapsed into one line per repo: drafts in the old
+  format (none of the grooming sections) point at `make retriage`, other
+  failures at `make review ALL=1`. `ALL=1` (`--all`) lists every row, each
+  problem on one line below it.
+- Held issues of a repo whose mode cannot comment (triage) have a report and
+  no draft. They are not inbox rows; each such repo gets one dim line.
+- `WORDS` ends in `!` above the comment word limit; `CHECK` is the
+  `task check-comment` result with a short reason; `READY` is the value in
+  the draft's `Size / risk / deps / ready` line.
+- Width and colour: `exec -T` gives the container no terminal, so
+  `make review` passes the host's width (`COLUMNS`, from `tput cols`) and
+  colour choice (`SPARE_CHANGE_COLOR`: on when stdout is a terminal and
+  `NO_COLOR` is unset or empty). No line is wider than the terminal: the
+  title is cut with an ellipsis, and below 70 columns `WORDS` is dropped,
+  below 56 `AGE` as well. `COLOR=always|never` (`--color`) overrides the
+  choice. Without colour the output is plain ASCII.
+
+- **approve** posts each draft through `task post` (the same code), so
+  only approve writes to GitHub. A draft that fails `check-comment` is
+  refused unless `FORCE=1` (`--force`). It records `approved_at` and emits
+  `review.approved`.
+- **reject** sets the status to `rejected` with the reason. Nothing is
+  posted. `task next` skips a rejected issue, even after it changes, until
+  `make retriage` queues it again. It emits `review.rejected`.
+- **export** and **import** move the drafts as a tar stream through
+  `exec -T` (stdout and stdin), so no host directory is mounted into the
+  broker. Export writes `<owner>__<repo>/N.comment.md` and `N.report.md`
+  (for reference; import ignores reports) and refuses to overwrite files
+  already in `DIR`. Import reads only `*/N.comment.md`. Every file must
+  belong to a held issue, keep the triage marker and pass `check-comment`;
+  if any file fails, nothing is imported. Unchanged files are skipped.
+  The replaced draft moves to `triage/<owner>__<repo>/history/`, the
+  issue's `review_history` lists it, and `review.imported` is emitted.
+
+`review list` and `review show` only read local state. `approve`, `reject`
+and `import` refuse to run outside the broker container.
 
 ### Re-triage
 
@@ -738,7 +817,8 @@ with `where: config` is written per bad content and repeated hourly),
 `agent.created`,
 `agent.started`, `agent.stopped` (with reasons), `task.picked`, `task.done`
 (with the report path, status `done` or `held`, and whether a comment was
-posted), `task.posted` (the owner posted a held draft), `issue.commented`
+posted), `task.posted` (the owner posted a held draft), `review.approved`,
+`review.rejected` and `review.imported` (the review inbox), `issue.commented`
 (comment URL, created or updated), `issue.labeled`, `issue.closed`,
 `label.created` (the owner path created the attribution label),
 `guard.denied` (local git guard and the owner path), `broker.allowed` and
@@ -761,6 +841,7 @@ old copies. `spare-change event emit TYPE --data JSON` appends an event.
 | `make agent-held NAME=N ISSUE=OWNER/REPO#N` | a held one-issue run (see "Held runs"); `scripts/agent-create.sh` also takes `--model M` |
 | `make agent-revoke NAME=N`, `make broker-list` | revoke an agent's capability; list registered identities (never the capabilities) |
 | `make post REPO=R ISSUE=N` | `spare-change task post` in the broker container: the owner posts a held draft and its existing suggested labels |
+| `make review [REPO=R]`, `review-show`, `review-approve`, `review-reject`, `review-export`, `review-import` | `spare-change review ...` in the broker container: the owner's inbox of held drafts (see "Review inbox") |
 | `make retriage REPO=R [ISSUES="N M"]` | `spare-change task retriage` in the broker container: the owner queues groomed issues again (see "Re-triage") |
 | (none) | `spare-change task check-comment [--path P]`: check a comment draft's sections and open questions (the agent's self-check; `task done` runs it too) |
 | `make broker-logs` | follow the broker's log (one line per gh decision) |

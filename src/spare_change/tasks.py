@@ -5,7 +5,8 @@ and prints it as JSON. `task done` records completion. State lives in
 ~/.spare-change/tasks.json:
 
     {"current": {"repo", "number", "updated_at", "picked_at"} | null,
-     "issues": {"owner/repo#N": {"status": "done" | "held" | "pending",
+     "issues": {"owner/repo#N": {"status": "done" | "held" | "pending"
+                                           | "rejected",
                                  "updated_at",
                                  "report", "done_at", "title", "commented",
                                  "comment_url", "comment_action", "labels",
@@ -22,9 +23,11 @@ Hold mode (env SPARE_CHANGE_HOLD_WRITES=1): the guard denies GitHub writes,
 `task next` says may_comment=false and draft_comment=true, and `task done`
 records status "held" with the comment draft and the suggested labels. The
 owner posts the draft later with `spare-change task post` (see post.py).
-A held issue is skipped like a done one.
+A held issue is skipped like a done one. The owner reviews held drafts with
+`spare-change review` (review.py); a rejected draft gives status "rejected",
+which `task next` always skips until `task retriage` queues the issue again.
 
-Re-triage (`task retriage`, the owner's command): a done or held issue gets
+Re-triage (`task retriage`, the owner's command): a done, held or rejected issue gets
 status "pending", so `task next` picks it again. The earlier record is kept
 in the issue's "history" list, and its report and comment draft move to
 triage/<slug>/history/. The posted comment, if any, stays on GitHub; the
@@ -107,6 +110,8 @@ COMMENT_ACTIONS = ("created", "updated")
 TRIAGED = ("done", "held")
 # Status set by `task retriage`: picked again by `task next`.
 PENDING = "pending"
+# Status set by `review reject`: skipped by `task next` until re-triaged.
+REJECTED = "rejected"
 ONE_ISSUE_ENV = "SPARE_CHANGE_ONE_ISSUE"
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 
@@ -213,6 +218,9 @@ def _payload(
 
 
 def _is_triaged(rec: dict | None, issue: dict) -> bool:
+    """Skipped by `task next`: triaged and unchanged since, or rejected."""
+    if rec and rec.get("status") == REJECTED:
+        return True
     return bool(
         rec
         and rec.get("status") in TRIAGED
@@ -695,7 +703,7 @@ def _archive(path: Path, stamp: str) -> str | None:
 def retriage(cfg: Config, repo_name: str, numbers: list[int] | None = None) -> dict:
     """Owner command: queue triaged issues of REPO for triage again.
 
-    Every done or held issue (or only NUMBERS) gets status "pending"; the
+    Every done, held or rejected issue (or only NUMBERS) gets status "pending"; the
     earlier record is appended to its "history" and its report and comment
     draft move to history/. Returns {"queued": [N...], "skipped": {N: why}}.
     No GitHub access; the posted comment stays and the next post edits it.
@@ -724,7 +732,7 @@ def retriage(cfg: Config, repo_name: str, numbers: list[int] | None = None) -> d
         ):
             skipped[n] = "it is the current task"
             continue
-        if rec.get("status") not in TRIAGED:
+        if rec.get("status") not in (*TRIAGED, REJECTED):
             skipped[n] = f"status is {rec.get('status')}"
             continue
         snapshot = {x: v for x, v in rec.items() if x != "history"}
